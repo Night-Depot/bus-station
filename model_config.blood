@@ -1,0 +1,281 @@
+/// Saved role models and agent limits of this app and the choice between them.
+namespace bus_station.model_config
+
+const MAX_FILE: u64 = 4096
+
+@derive(std.Json)
+pub struct Model {
+    pub provider: bus_station.managed_provider.Provider,
+    pub id: str,
+}
+
+/// The name the operator sees.
+pub fn Model.label(model: Model) -> str {
+    match model.id {
+        "haiku" => "Haiku",
+        "sonnet" => "Sonnet",
+        "opus" => "Opus",
+        _ => model.id.clone(),
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SavedModel {
+    provider: str,
+    id: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SavedModels {
+    @std.Json(omit_empty: true)
+    dispatcher: Option<SavedModel>,
+    @std.Json(omit_empty: true)
+    manager: Option<SavedModel>,
+    @std.Json(omit_empty: true)
+    orchestrator: Option<SavedModel>,
+    @std.Json(omit_empty: true)
+    active_agents: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    archived_agents: Option<u64> = .None,
+}
+
+const MAX_AGENTS: u64 = 100
+
+/// How many managed agents a station keeps, without the Dispatcher.
+@derive(Copy, Eq, std.Json)
+pub struct Limits {
+    pub active: u64 = 20,
+    pub archived: u64 = 20,
+}
+
+priv fn Limits.valid(limits: Limits) -> bool {
+    limits.active >= 1 && limits.active <= MAX_AGENTS && limits.archived >= 1 && limits.archived <= MAX_AGENTS
+}
+
+priv fn SavedModels.limits(saved: SavedModels) -> Limits {
+    Limits { active: saved.active_agents ?? 20, archived: saved.archived_agents ?? 20 }
+}
+
+priv fn config_path() -> str needs { std.sys.Env } fails { bus_station.CliError } {
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !base.starts_with("/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !home.starts_with("/") {
+            fail bus_station.CliError { message: "set HOME or an absolute XDG_CONFIG_HOME for role model preferences" }
+        }
+        base = std.path.join(home, ".config")
+    }
+    std.path.join(base, "bus-station/role-models.json")
+}
+
+priv fn provider_named(name: str) -> Option<bus_station.managed_provider.Provider> {
+    match name {
+        "claude" => .Some(.Claude),
+        "codex" => .Some(.Codex),
+        _ => .None,
+    }
+}
+
+priv fn load(path: str) -> SavedModels needs { std.sys.Fs } fails { bus_station.CliError } {
+    let hint = "read role model preferences at $path; fix or move this file to restore Haiku defaults"
+    let data = std.sys.Fs.read_regular_bounded(path, MAX_FILE) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return SavedModels { dispatcher: .None, manager: .None, orchestrator: .None },
+        std.sys.IoError { kind: .Invalid, .. } => fail bus_station.CliError { message: "cannot $hint: not a file of at most $MAX_FILE bytes" },
+        std.sys.IoError { kind, .. } => fail bus_station.CliError { message: "cannot $hint: ${kind.message()}" },
+    }
+    let saved = std.json.decode_bytes<SavedModels>(data) catch {
+        std.json.Bad { at, expected, .. } => fail bus_station.CliError { message: "cannot $hint: expected $expected at byte $at" },
+    }
+    for entry in [saved.dispatcher.clone(), saved.manager.clone(), saved.orchestrator.clone()] {
+        if entry is .Some(model) {
+            if provider_named(model.provider).is_none() {
+                fail bus_station.CliError { message: "cannot $hint: provider must be claude or codex" }
+            }
+            if !bus_station.managed_provider.valid_model(model.id) {
+                fail bus_station.CliError { message: "cannot $hint: invalid model ID" }
+            }
+        }
+    }
+    if !saved.limits().valid() { fail bus_station.CliError { message: "cannot $hint: agent limits must be 1–$MAX_AGENTS" } }
+    saved
+}
+
+@derive(std.Json)
+pub struct Models {
+    pub dispatcher: Model,
+    pub manager: Model,
+    // Also the model of a worker whose parent has none to inherit.
+    pub orchestrator: Model,
+}
+
+priv fn or_haiku(saved: Option<SavedModel>) -> Model {
+    if saved is .Some(model) {
+        return Model { provider: provider_named(model.provider) ?? .Claude, id: model.id.clone() }
+    }
+    Model { provider: .Claude, id: "haiku" }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Role {
+    Dispatcher
+    Manager
+    Orchestrator
+}
+
+pub const ROLES: [Role; 3] = [.Dispatcher, .Manager, .Orchestrator]
+
+pub fn Role.label(role: Role) -> str {
+    match role {
+        .Dispatcher => "Dispatcher",
+        .Manager => "Manager",
+        .Orchestrator => "Orchestrator",
+    }
+}
+
+pub fn role_named(label: str) -> Option<Role> {
+    for role in ROLES {
+        if role.label() == label { return .Some(role) }
+    }
+    .None
+}
+
+/// The model of each role while the station runs, and the ones on offer.
+@derive(std.Json)
+pub struct Settings {
+    pub models: Models,
+    pub catalog: Catalog,
+    pub limits: Limits = Limits {},
+    // The CLIs have not told their catalogs yet.
+    pub pending: bool,
+    // Empty when choices are not saved.
+    path: str,
+    // Roles whose saved model has to be in a reported catalog before use.
+    guarded: Vec<Role>,
+}
+
+pub fn Settings.of(models: Models) -> Settings {
+    Settings { models: models.clone(), catalog: Catalog.builtin(), pending: false, path: "", guarded: [] }
+}
+
+/// Haiku for every role, not saved.
+pub fn Settings.haiku() -> Settings {
+    Settings.of(Models { dispatcher: or_haiku(.None), manager: or_haiku(.None), orchestrator: or_haiku(.None) })
+}
+
+/// The saved model of each role, else Haiku. `chosen` (a Claude model from
+/// --dispatcher-model) replaces only the Dispatcher's. A broken file fails
+/// even with `chosen`.
+pub fn role_models(chosen: Option<str>) -> Settings needs { std.sys.Env, std.sys.Fs } fails { bus_station.CliError } {
+    let path = config_path()?
+    let saved = load(path)?
+    let dispatcher = or_haiku(saved.dispatcher)
+    if chosen is .Some(id) { dispatcher = Model { provider: .Claude, id: id.clone() } }
+    let settings = Settings.of(Models { dispatcher: move dispatcher, manager: or_haiku(saved.manager), orchestrator: or_haiku(saved.orchestrator) })
+    if saved.dispatcher.is_some() && chosen.is_none() { settings.guarded.push(.Dispatcher) }
+    if saved.manager.is_some() { settings.guarded.push(.Manager) }
+    if saved.orchestrator.is_some() { settings.guarded.push(.Orchestrator) }
+    settings.path = move path
+    settings.limits = saved.limits()
+    settings
+}
+
+pub fn Settings.model(settings: Settings, role: Role) -> Model {
+    match role {
+        .Dispatcher => settings.models.dispatcher.clone(),
+        .Manager => settings.models.manager.clone(),
+        .Orchestrator => settings.models.orchestrator.clone(),
+    }
+}
+
+/// Whether a choice outlives this station.
+pub fn Settings.saved(settings: Settings) -> bool { !settings.path.is_empty() }
+
+/// The name in the reported catalog, else the usual one.
+pub fn Settings.label(settings: Settings, model: Model) -> str {
+    if settings.catalog.find(model) is .Some(row) { row.label.clone() } else { model.label() }
+}
+
+/// Whether a saved model still has to be compared with the catalogs.
+pub fn Settings.needs_catalog(settings: Settings) -> bool { !settings.guarded.is_empty() }
+
+/// Why the model of a role cannot be used; empty when it can. A saved choice
+/// is never replaced silently.
+pub fn Settings.warning(settings: Settings, role: Role) -> str {
+    if !settings.guarded.contains(role) { return "" }
+    if settings.pending { return "Checking the saved ${role.label()} model. Try again when the catalog is ready." }
+    let model = settings.model(role)
+    let alias = model.provider is .Claude && (model.id == "haiku" || model.id == "sonnet" || model.id == "opus")
+    // Haiku is also the default, so it works when no catalog can be read.
+    if alias && model.id == "haiku" { return "" }
+    let reported = if model.provider is .Claude { settings.catalog.claude_reported } else { settings.catalog.codex_reported }
+    if reported && (alias || settings.catalog.find(model).is_some()) { return "" }
+    "${role.label()} model ${model.provider.label()} / ${settings.label(model)} is unavailable or could not be verified. Choose another model in Settings; no fallback was used."
+}
+
+/// The model to start a role with now.
+pub fn Settings.checked(settings: Settings, role: Role) -> Model fails { bus_station.CliError } {
+    let warning = settings.warning(role)
+    if !warning.is_empty() { fail bus_station.CliError { message: move warning } }
+    settings.model(role)
+}
+
+/// A model that a caller named as claude:<id> or codex:<id>.
+pub fn Settings.offered(settings: Settings, choice: str) -> Model fails { bus_station.CliError } {
+    let at = choice.find(":") ?? choice.len()
+    if at == choice.len() { fail bus_station.CliError { message: "use claude:<id> or codex:<id> for worker_model" } }
+    let provider = provider_named(choice[0..at])
+    let .Some(known) = provider else { fail bus_station.CliError { message: "unknown worker model provider" } }
+    let model = Model { provider: known, id: choice[at + 1..choice.len()].clone() }
+    if settings.catalog.find(model).is_none() { fail bus_station.CliError { message: "worker model is not in the station catalog" } }
+    model
+}
+
+priv fn saved_model(model: Model) -> Option<SavedModel> {
+    .Some(SavedModel { provider: if model.provider is .Claude { "claude" } else { "codex" }, id: model.id.clone() })
+}
+
+priv fn store(path: str, saved: SavedModels) needs { std.sys.Fs } fails { bus_station.CliError } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.Fs.write_durable(path, "${std.json.encode_pretty(saved)}\n", .Ordered)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail bus_station.CliError {
+            message: "could not save role model preferences at $path: ${kind.message()}",
+        },
+    }
+}
+
+/// Use these limits from now on, and remember them for later stations.
+pub fn Settings.choose_limits(mut settings: Settings, limits: Limits) needs { std.sys.Fs } fails { bus_station.CliError } {
+    if !limits.valid() { fail bus_station.CliError { message: "agent limits must be 1–$MAX_AGENTS" } }
+    if !settings.path.is_empty() {
+        let saved = load(settings.path)?
+        saved.active_agents = .Some(limits.active)
+        saved.archived_agents = .Some(limits.archived)
+        store(settings.path, saved)?
+    }
+    settings.limits = limits
+}
+
+/// Use a model for new agents of a role, and remember it for later stations.
+/// Other roles keep what the file says about them.
+pub fn Settings.choose(mut settings: Settings, role: Role, model: Model) needs { std.sys.Fs } fails { bus_station.CliError } {
+    if !bus_station.managed_provider.valid_model(model.id) { fail bus_station.CliError { message: "invalid model ID" } }
+    if !settings.path.is_empty() {
+        let saved = load(settings.path)?
+        match role {
+            .Dispatcher => saved.dispatcher = saved_model(model),
+            .Manager => saved.manager = saved_model(model),
+            .Orchestrator => saved.orchestrator = saved_model(model),
+        }
+        store(settings.path, saved)?
+        if !settings.guarded.contains(role) { settings.guarded.push(role) }
+    }
+    match role {
+        .Dispatcher => settings.models.dispatcher = model.clone(),
+        .Manager => settings.models.manager = model.clone(),
+        .Orchestrator => settings.models.orchestrator = model.clone(),
+    }
+}

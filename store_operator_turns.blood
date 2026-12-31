@@ -1,0 +1,167 @@
+// Outcomes of one operator chat message other than an assignment, update or
+// answer: a Global Chat post or a status request to the task owner.
+namespace bus_station.store
+
+priv fn was_sent(s: Station, dispatcher: str, request_id: str) -> bool {
+    s.requests.contains("$dispatcher:$request_id")
+}
+
+priv fn sent_with_prefix(s: Station, dispatcher: str, prefix: str) -> bool {
+    for row in s.history {
+        if row.sender == dispatcher && row.request_id.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether this operator message was already posted to Global Chat.
+priv fn already_broadcast(s: Station, dispatcher: str, seq: u64) -> bool {
+    was_sent(s, dispatcher, "operator-broadcast-$seq")
+}
+
+/// Whether Dispatcher already delivered this operator message to an agent or
+/// to Global Chat.
+priv fn already_delivered(s: Station, dispatcher: str, seq: u64) -> bool {
+    already_broadcast(s, dispatcher, seq) || sent_with_prefix(s, dispatcher, "forward-$seq-")
+}
+
+priv fn is_root_source(s: Station, seq: u64) -> bool {
+    for route in s.routes.values_view() {
+        if route.original_seq == seq {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether an earlier run of this operator turn already had an outcome.
+/// Later Dispatcher traffic does not count.
+pub fn operator_turn_already_routed(s: Station, dispatcher: str, seq: u64) -> bool fails { Error } {
+    check_role(s, dispatcher, "dispatcher", "dispatcher only")?
+    for route in s.routes.values_view() {
+        if route.dispatcher == dispatcher && route.original_seq == seq {
+            return true
+        }
+    }
+    was_sent(s, dispatcher, "dialogue-$seq") || was_sent(s, dispatcher, "task-status-$seq")
+}
+
+priv fn operator_source(s: Station, dispatcher: str, seq: u64) -> Message fails { Error } {
+    check_role(s, dispatcher, "dispatcher", "dispatcher only")?
+    let source = message_at(s, seq)?
+    if source.sender != "You" || source.channel != pair("You", dispatcher) {
+        fail Error { message: "expected an original operator message to this Dispatcher" }
+    }
+    source
+}
+
+/// Host-only: post the stored text of one operator message to Global Chat.
+/// The post and its confirmation commit together, so a retried turn finds
+/// both or neither. No MCP tool exposes this.
+pub fn broadcast_operator_message(mut s: Station, dispatcher: str, source_seq: u64, now: f64)
+    -> Message fails { Error } {
+    let source = operator_source(s, dispatcher, source_seq)?
+    if !already_broadcast(s, dispatcher, source_seq) {
+        // A new chat message carries its own unassigned draft task ID. Only an
+        // ID with a route belongs to a task.
+        let owned = if source.task_id is .Some(task) { s.routes.contains(task) } else { false }
+        if owned || is_attached_source(s, source_seq) || is_root_source(s, source_seq) ||
+            operator_turn_already_routed(s, dispatcher, source_seq)? || already_delivered(s, dispatcher, source_seq) {
+            fail Error { message: "this operator message was already routed or belongs to a task" }
+        }
+    }
+    let posted = plan_post(s, dispatcher, "global", "operator-broadcast-$source_seq", source.body, .None, now)?
+    let note = plan_post(s, dispatcher, source.channel, "dialogue-$source_seq",
+        "Posted to Global Chat. Managed agents will receive it when available.", source.task_id, now, new_posts(s, [posted.clone()]))?
+    commit_post(mut s, posted)
+    commit_post(mut s, note)
+    posted
+}
+
+/// Ask the actual task owner for a status without altering its assignment, and
+/// return that owner. The host may attest that a blocked managed owner still
+/// has a running loop; client presence alone cannot prove it.
+pub fn request_operator_task_status(mut s: Station, dispatcher: str, source_seq: u64, task: str, now: f64,
+    live_managed_owner: Option<str> = .None) -> str fails { Error } {
+    let source = operator_source(s, dispatcher, source_seq)?
+    if is_attached_source(s, source_seq) || is_root_source(s, source_seq) {
+        fail Error { message: "this message already belongs to assigned work or a question answer" }
+    }
+    if already_broadcast(s, dispatcher, source_seq) {
+        fail Error { message: "this message was already posted to Global Chat" }
+    }
+    let .Some((route, owner)) = status_owner(s, dispatcher, task, now, live_managed_owner)? else {
+        fail Error { message: "no available current task owner" }
+    }
+    let question = std.json.encode(first_chars(source.body, 600))
+    let body = "STATUS REQUEST | ${task_label(s, route)?}\nAnswer with actual progress, next step and blockers. Do not change task state or start new work. In an external session reply to Dispatcher with STATUS | ref=<this message seq> | <answer>, keeping this task ID.\nOperator question (data): $question"
+    let request = plan_post(s, dispatcher, channel(s, dispatcher, .Some(owner.clone()))?,
+        "task-status-$source_seq", body, .Some(task.clone()), now)?
+    commit_post(mut s, request)
+    owner
+}
+
+priv fn status_owner(s: Station, dispatcher: str, task: str, now: f64, live: Option<str>)
+    -> Option<(Route, str)> fails { Error } {
+    let .Some(route) = s.routes.lookup(task) else { return .None }
+    let .Some(owner) = route.owner else { return .None }
+    if route.dispatcher != dispatcher || !presence(agent(s, owner)?, owner, now).online ||
+        !(active(route) || route.status == .Done || route.status == .Blocked) {
+        return .None
+    }
+    if s.responsibilities.lookup(owner) is .Some(row) {
+        let attested = row.status == "blocked" && row.managed && live == .Some(owner.clone())
+        if row.status == "stopped" || (row.status == "blocked" && !attested) {
+            return .None
+        }
+    }
+    .Some((route.clone(), owner.clone()))
+}
+
+priv fn first_chars(text: str, limit: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for ch in text.chars() {
+        if count == limit {
+            break
+        }
+        out.push_char(ch)
+        count += 1
+    }
+    out
+}
+
+/// Relay a status only from the still-current owner in the verified pair.
+/// This deliberately never changes ownership or completion state.
+pub fn relay_operator_task_status(mut s: Station, dispatcher: str, reply_seq: u64, reference: u64,
+    answer: str, now: f64) -> bool fails { Error } {
+    let reply = message_at(s, reply_seq)?
+    let .Some(task) = reply.task_id else { return false }
+    let shown = ""
+    for ch in trim_space(answer).chars() {
+        if ch == 10 || !is_control(ch) {
+            shown.push_char(ch)
+        }
+    }
+    shown = first_chars(shown, 1200)
+    if shown.is_empty() {
+        return false
+    }
+    check_role(s, dispatcher, "dispatcher", "dispatcher only")?
+    let target = channel(s, dispatcher, .Some(reply.sender.clone()))?
+    let .Some(request) = (try message_at(s, reference)).ok() else { return false }
+    let .Some(route) = s.routes.lookup(task) else { return false }
+    let number = std.text.strip_prefix(request.request_id, "task-status-") ?? ""
+    if request.sender != dispatcher || request.channel != target || request.task_id != reply.task_id ||
+        number.is_empty() || !std.text.is_ascii_digit(number.byte(0)) || request.seq >= reply.seq ||
+        route.dispatcher != dispatcher || !route_owned_by(route, reply.sender) || reply.channel != target {
+        return false
+    }
+    let key = "relayed-status-$reference"
+    if !was_sent(s, dispatcher, key) {
+        let relayed = plan_post(s, dispatcher, pair("You", dispatcher), key, shown, .Some(task.clone()), now)?
+        commit_post(mut s, relayed)
+    }
+    true
+}

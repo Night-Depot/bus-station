@@ -1,0 +1,191 @@
+/// The protocol side of the state that `--watch` hands to the next version.
+/// What waits on an open connection has no place here: the host replaces the
+/// program only when nothing does.
+namespace bus_station.protocol
+
+@derive(std.Json)
+priv struct SavedSession {
+    role: str,
+    agent: str,
+    used: u64,
+    // The client's own `initialize`. The next version answers it again, so the
+    // session gets its catalog and the client keeps its session ID.
+    hello: str,
+    ready: bool,
+}
+
+@derive(std.Json)
+pub struct SavedApp {
+    priv station: bus_station.store.SavedStation,
+    priv sessions: Map<str, SavedSession>,
+    priv station_id: str,
+    priv session_prefix: str,
+    priv sequence: u64,
+    priv integration_enabled: bool,
+    priv approvals: bus_station.approvals.SavedLedger,
+    priv settings: bus_station.model_config.Settings,
+    priv agent_models: Map<str, bus_station.model_config.Model>,
+    priv handoffs: Map<str, str>,
+    priv images: Map<str, str> = Map.new(),
+    priv attachments: Map<str, Vec<str>> = Map.new(),
+    priv prompted: Map<str, bus_station.dashboard.AgentPrompts> = Map.new(),
+    priv refining: bool,
+    priv titles: Vec<TitleRequest>,
+}
+
+pub fn StationApp.save(app: StationApp) -> SavedApp {
+    let sessions: Map<str, SavedSession> = Map.new()
+    for token in app.sessions.keys_view() {
+        if app.sessions.get_view(token) is .Some(session) {
+            sessions.insert(token.clone(), SavedSession {
+                role: session.role.clone(), agent: session.agent.clone(), used: session.used,
+                hello: session.hello.clone(), ready: session.mcp.phase() is .Ready { .. },
+            })
+        }
+    }
+    SavedApp {
+        station: app.station.save(), sessions: move sessions,
+        station_id: app.station_id.clone(), session_prefix: app.session_prefix.clone(), sequence: app.sequence,
+        integration_enabled: app.integration_enabled, approvals: app.approvals.save(), settings: app.settings.clone(),
+        agent_models: app.agent_models.clone(), handoffs: app.handoffs.clone(), attachments: app.images.clone(), prompted: app.prompted.clone(), refining: app.refining, titles: app.titles.clone(),
+    }
+}
+
+/// A version that kept one image per message wrote it elsewhere. Show each one
+/// that `saved` still holds where `old` had it, so that it does not look lost.
+pub fn SavedApp.show_old_images(mut saved: SavedApp, old: SavedApp) {
+    for (seq, image) in old.images.entries() {
+        if saved.attachments.lookup(seq) == .Some([image.clone()]) { saved.images.insert(seq.clone(), image.clone()) }
+    }
+}
+
+pub fn SavedApp.restore(saved: SavedApp) -> StationApp fails { mcp.Error } {
+    let app = StationApp.new(bus_station.AGENT_PROTOCOL, saved.station_id, saved.session_prefix)
+    app.station = saved.station.restore()
+    app.sequence = saved.sequence
+    app.integration_enabled = saved.integration_enabled
+    app.approvals = saved.approvals.restore()
+    app.settings = saved.settings.clone()
+    app.agent_models = saved.agent_models.clone()
+    app.handoffs = saved.handoffs.clone()
+    app.images = saved.attachments.clone()
+    for (seq, image) in saved.images.entries() { app.images.insert(seq.clone(), [image.clone()]) }
+    app.prompted = saved.prompted.clone()
+    app.refining = saved.refining
+    app.titles = saved.titles.clone()
+    for (token, old) in saved.sessions.entries() {
+        let session = build_session(app, old.agent)?
+        let _ = session.feed(std.bytes.of_str(old.hello))
+        if old.ready { let _ = session.feed(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")) }
+        let _ = session.take_outbound()
+        app.sessions.insert(token.clone(), Session {
+            role: old.role.clone(), agent: old.agent.clone(), used: old.used, hello: old.hello.clone(), mcp: move session,
+        })
+    }
+    app
+}
+
+/// Whether the operator still has to decide about a tool request, or its answer
+/// is not delivered yet.
+pub fn StationApp.has_prompts(app: StationApp) -> bool { !app.prompts.is_empty() || !app.approvals.is_empty() }
+
+/// Whether no client waits for anything.
+pub fn StationApp.is_idle(app: StationApp) -> bool {
+    !app.has_prompts() && app.pending.is_empty() && app.closing.is_empty() && app.edits.is_empty() && app.edit_results.is_empty() && app.completions.is_empty()
+}
+
+/// While held, `wait_messages` returns at once, as if its time had run out.
+pub fn StationApp.hold(mut app: StationApp, on: bool) { app.holding = on }
+
+@derive(std.Json)
+priv struct SavedActive {
+    turn: bus_station.managed_provider.SavedTurn,
+    message: bus_station.store.Message,
+    mark: u64,
+    dialogue: Option<Dialogue>,
+}
+
+@derive(std.Json)
+priv struct SavedAgent {
+    config: bus_station.managed_provider.Config,
+    stopped: bool,
+    active: Option<SavedActive>,
+}
+
+@derive(std.Json)
+priv struct SavedTitle {
+    turn: bus_station.managed_provider.SavedTurn,
+    request: TitleRequest,
+}
+
+@derive(std.Json)
+pub struct SavedCoordinator {
+    priv config: bus_station.managed_provider.Config,
+    priv active: Option<SavedActive>,
+    priv titles: Vec<SavedTitle>,
+    priv agents: Vec<SavedAgent>,
+    priv polled: u64,
+    priv hook_settled: bool,
+    priv approvals_notice: str,
+    priv status: str,
+}
+
+priv fn save_active(active: Option<ActiveTurn>) -> Option<SavedActive> {
+    let .Some(live) = active else { return .None }
+    .Some(SavedActive { turn: live.turn.save(), message: live.message.clone(), mark: live.mark, dialogue: live.dialogue.clone() })
+}
+
+priv fn restore_active(saved: Option<SavedActive>) -> Option<ActiveTurn> needs { std.os.Libc } {
+    let .Some(live) = saved else { return .None }
+    .Some(ActiveTurn { turn: live.turn.restore(), message: live.message.clone(), mark: live.mark, dialogue: live.dialogue.clone() })
+}
+
+/// Whether nothing runs that cannot move to the next version. Asking the CLIs
+/// for their models or their permission hook takes a few seconds at most.
+pub fn Coordinator.is_settled(supervisor: Coordinator) -> bool { supervisor.discovery.is_none() && supervisor.hook.is_none() }
+
+pub fn Coordinator.save(supervisor: Coordinator) -> SavedCoordinator {
+    let titles: Vec<SavedTitle> = []
+    for running in supervisor.titles { titles.push(SavedTitle { turn: running.turn.save(), request: running.request.clone() }) }
+    let agents: Vec<SavedAgent> = []
+    for run in supervisor.agents {
+        agents.push(SavedAgent { config: run.config.clone(), stopped: run.stopped, active: save_active(run.active) })
+    }
+    SavedCoordinator {
+        config: supervisor.config.clone(), active: save_active(supervisor.active), titles: move titles, agents: move agents,
+        polled: supervisor.polled, hook_settled: supervisor.hook_settled, approvals_notice: supervisor.approvals_notice.clone(),
+        status: supervisor.status.clone(),
+    }
+}
+
+/// Take over the running turns. Only the program that replaced the old one in
+/// its process may do this, since they are its children.
+pub fn SavedCoordinator.restore(saved: SavedCoordinator) -> Coordinator needs { std.os.Libc } {
+    let titles: Vec<TitleTurn> = []
+    for running in saved.titles { titles.push(TitleTurn { turn: running.turn.restore(), request: running.request.clone() }) }
+    let agents: Vec<AgentRun> = []
+    for run in saved.agents {
+        let config = run.config.clone()
+        config.instructions = agent_policy(config.role)
+        agents.push(AgentRun { config: move config, stopped: run.stopped, active: restore_active(run.active) })
+    }
+    // Later turns follow the texts of this version.
+    let config = saved.config.clone()
+    config.instructions = DISPATCHER_POLICY.clone()
+    Coordinator {
+        config: move config, active: restore_active(saved.active), discovery: .None, titles: move titles, agents: move agents,
+        polled: saved.polled, hook: .None, hook_settled: saved.hook_settled, approvals_notice: saved.approvals_notice.clone(),
+        status: saved.status.clone(),
+    }
+}
+
+/// The pipes of the running turns.
+pub fn SavedCoordinator.outputs(saved: SavedCoordinator) -> Vec<i32> {
+    let found: Vec<i32> = []
+    if saved.active is .Some(live) { found.append_move(live.turn.child.pipes()) }
+    for running in saved.titles { found.append_move(running.turn.child.pipes()) }
+    for run in saved.agents {
+        if run.active is .Some(live) { found.append_move(live.turn.child.pipes()) }
+    }
+    found
+}

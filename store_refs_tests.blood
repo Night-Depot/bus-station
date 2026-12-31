@@ -1,0 +1,99 @@
+namespace bus_station.store
+
+priv fn assign_text(mut s: Station, task: str, owner: str, body: str) -> Message fails { Error } {
+    let _ = publish(mut s, "You", task, body, .Some("DispatchDesk"), .Some(task.clone()), 100.0)?
+    assign_root(mut s, "DispatchDesk", task, owner, .None, 100.0)?
+}
+
+priv fn card_refs(s: Station, task: str) -> Vec<TaskReference> fails { Error, NotFound } {
+    for card in dispatcher_task_cards(s, "DispatchDesk")? {
+        if card.id == task {
+            return card.references.clone()
+        }
+    }
+    fail NotFound {}
+}
+
+test "references from the original request are typed, scoped and deduplicated" {
+    let s = routing_fixture()?
+    let _ = assign_text(mut s, "task-a", "Alpha", "Build #88 and check [issue](https://github.com/Acme/One/issues/7?x=secret#frag), https://github.com/acme/one/issues/7 and https://github.com/acme/one/pull/7.")?
+    let _ = assign_text(mut s, "task-b", "Beta", "Fix https://github.com/acme/two/issues/7 and https://gitlab.com/Group/Sub/Foo/-/issues/7. Ignore https://example.test/foreign/repo/issues/7.")?
+    let first = card_refs(s, "task-a")?
+    assert first.len() == 2
+    assert first[0] == TaskReference { provider: "github", origin: "https://github.com", repo: "acme/one", kind: "issue", number: 7 }
+    assert first[1].kind == "pull_request"
+    assert first[1].number == 7
+    assert !std.json.encode(first).contains("secret")
+    let second = card_refs(s, "task-b")?
+    assert second.len() == 2
+    assert second[0].repo == "acme/two"
+    assert second[1].provider == "gitlab"
+    assert second[1].repo == "group/sub/foo"
+    assert operator_tasks(s, "You")?.len() == 2
+}
+
+test "only the owner's reports to its Dispatcher add pull requests" {
+    let s = routing_fixture()?
+    let _ = assign_text(mut s, "task-a", "Alpha", "Fix #7 in the project.")?
+    assert card_refs(s, "task-a")?.is_empty()
+    let _ = publish(mut s, "Beta", "foreign", "My PR: https://github.com/bad/task/pull/19", .Some("DispatchDesk"), .Some("task-a"), 100.0)?
+    let _ = publish(mut s, "Alpha", "unscoped", "PR https://github.com/bad/no-task/pull/5", .Some("DispatchDesk"), .None, 100.0)?
+    let _ = publish(mut s, "Alpha", "global", "PR https://github.com/bad/global/pull/5", .None, .Some("task-a"), 100.0)?
+    let _ = publish(mut s, "Alpha", "refs", "PRs: https://code.example.test/team/repo/pulls/7 https://github.com/team/another/pull/7 https://github.com/team/another/issues/88.", .Some("DispatchDesk"), .Some("task-a"), 100.0)?
+    let _ = publish(mut s, "Alpha", "same", "https://github.com/team/another/pull/7", .Some("DispatchDesk"), .Some("task-a"), 100.0)?
+    let out = card_refs(s, "task-a")?
+    assert out.len() == 1 && out[0].provider == "github" && out[0].repo == "team/another"
+    assert dispatcher_task_cards(s, "DispatchDesk")?[0].status == "assigned"
+}
+
+test "references come only from the owner after a reroute" {
+    let s = routing_fixture()?
+    let first = assign_text(mut s, "task-a", "Alpha", "Inspect https://github.com/team/proj/issues/7.")?
+    let ret = return_task(mut s, "Alpha", "task-a", first.seq, "wrong owner", 100.0)?
+    let _ = assign_root(mut s, "DispatchDesk", "task-a", "Beta", ret.event_seq, 100.0)?
+    let _ = publish(mut s, "Alpha", "stale", "PR https://github.com/team/proj/pull/8", .Some("DispatchDesk"), .Some("task-a"), 100.0)?
+    let _ = publish(mut s, "Beta", "done", "DONE | PR https://github.com/team/proj/pull/9", .Some("DispatchDesk"), .Some("task-a"), 100.0)?
+    let out = card_refs(s, "task-a")?
+    assert out.len() == 2
+    assert out[0].number == 7
+    assert out[1].number == 9
+    assert dispatcher_task_cards(s, "DispatchDesk")?[0].status == "done"
+}
+
+test "references reject addresses that only resemble an issue" {
+    for text in ["http://github.com/a/b/issues/1", "https://github.com:444/a/b/issues/1", "https://u@github.com/a/b/issues/1",
+        "https://github.com/a/b/issues/0", "https://github.com/a/b/issues/1x", "https://github.com/a/b/issues/9223372036854775808",
+        "https://github.com/a/b/issues/99999999999999999999999", "https://github.com/a/b/issues/", "https://github.com/a/b/pulls/1",
+        "https://github.com/a/b/pull/1/files", "https://github.com/a/%20/issues/1", "https://github.com/a/issues/1",
+        "https://gitlab.com/a/b/issues/1", "https://gitlab.com/a/-/issues/1", "https://gitlab.com/1/2/3/4/5/6/7/8/9/-/issues/1",
+        "https://github.com.evil.test/a/b/issues/1", "https://github.com"] {
+        assert public_reference(std.url.parse(text)?).is_none()
+    }
+    for text in ["https://github.com:443/a/b/issues/1/", "https://GitHub.com/A/b/issues/001", "https://github.com/a/b/issues/9223372036854775807",
+        "https://gitlab.com/1/2/3/4/5/6/7/8/-/merge_requests/1"] {
+        assert public_reference(std.url.parse(text)?).is_some()
+    }
+}
+
+test "references are bounded per kind and set the label of a suggested title" {
+    let s = routing_fixture()?
+    let body = "Look:"
+    for n in 1..=6 {
+        body.push(" https://github.com/a/b/issues/$n")
+    }
+    let _ = assign_text(mut s, "task-a", "Alpha", body)?
+    assert card_refs(s, "task-a")?.len() == 4
+    let pulls = "PRs"
+    for n in 1..=12 {
+        pulls.push(" https://github.com/a/b/pull/$n")
+    }
+    let _ = publish(mut s, "Alpha", "prs", pulls, .Some("DispatchDesk"), .Some("task-a"), 100.0)?
+    let out = card_refs(s, "task-a")?
+    assert out.len() == 12
+    assert out[3].number == 4
+    assert out[11].number == 8
+
+    let _ = assign_text(mut s, "task-b", "Beta", "Fix it https://github.com/a/b/issues/3")?
+    assert set_initial_semantic_title(mut s, "DispatchDesk", "task-b", "Repair the parser")
+    assert dispatcher_task_cards(s, "DispatchDesk")?[0].title == "#3 · Repair the parser"
+}

@@ -1,0 +1,38 @@
+/// The public dashboard as plain text, for a log or the `dashboard` command.
+namespace bus_station.dashboard
+
+priv fn plain_rows(data: Data, endpoint: str, width: u64) -> Vec<Row> {
+    let rows: Vec<Row> = heading(data, endpoint, width)
+    rows.push(Row { text: "" })
+    rows.push(single("Agents  ·  Departure Board", width, .None, .Some(.Cyan)))
+    if data.agents.is_empty() { rows.push(Row { text: "  No registered agents." }) }
+    for agent in data.agents {
+        let (state, tone): (str, Tone) =
+            if agent.active { ("ACTIVE ", .Green) } else if agent.online { ("IDLE   ", .Yellow) } else { ("OFFLINE", .Dark) }
+        rows.push(styled([
+            part("  ", .None), part(state, .Some(tone)),
+            part("  ${visible(agent.id, 80)}  (${visible(agent.role, 20)})  heartbeat ${age(data.now, agent.heartbeat)}  activity ${age(data.now, agent.activity)}", .None),
+        ], width, .None))
+    }
+    rows.push(Row { text: "" })
+    rows.push(single("File Locks  ·  Reserved Bays", width, .None, .Some(.Cyan)))
+    if data.locks.is_empty() { rows.push(Row { text: "  No reserved files." }) }
+    for lock in data.locks {
+        let left = std.text.fmt_f64_fixed(std.f64.ceil(lock.expires - data.now), 0)
+        rows.push(single("  ${visible(lock.path, 160)}  ← ${visible(lock.owner, 80)}  • gen ${lock.generation}  • ${left}s left", width, .None, .None))
+    }
+    rows.push(Row { text: "" })
+    rows.push(single("Global Messages  ·  Announcement Board (newest first)", width, .None, .Some(.Cyan)))
+    if data.global.is_empty() { rows.push(Row { text: "  No global messages." }) }
+    for message in data.global {
+        rows.push(single("  #${message.seq}  ${age(data.now, message.created)}  ${visible(message.sender, 80)}: ${visible(message.body, 140)}", width, .None, .None))
+    }
+    rows
+}
+
+/// Lines of text for a public snapshot.
+pub fn plain(snapshot: std.json.Value, endpoint: str, color: bool) -> str {
+    let out = ""
+    for row in plain_rows(Data.read(snapshot), endpoint, MAX_SIDE) { out.push("${paint(row, color, false)}\n") }
+    out
+}

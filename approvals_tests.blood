@@ -1,0 +1,330 @@
+namespace bus_station.approvals
+
+priv const TURN_A: str = "d4e68bcf-a127-4dd3-8ad5-642e26016cd4"
+priv const TURN_B: str = "3ec12472-c8da-40a8-9d48-bba3a687e11b"
+
+priv fn payload(s: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"path\":${std.json.encode(s)}}")?
+}
+
+test "approvals are exact once per request and preserve the submitted tool input" {
+    let ledger = Ledger.new()
+    assert ledger.open_turn(TURN_A, "Orch", .Some("task-a"))
+    assert ledger.open_turn(TURN_B, "Worker", .None)
+    let args = payload("first")?
+    let call = Call { rpc_id: .Some(.Number("1")), tool_use_id: .Some("tool-1") }
+    let .Pending(first) = ledger.ask(TURN_A, call, "Read", args, 10) else { assert false; return }
+    let .Pending(second) = ledger.ask(TURN_B, call, "Read", payload("second")?, 12) else { assert false; return }
+    assert ledger.take_result(TURN_A, second, 12) is .Denied(.Closed)
+    assert ledger.ask(TURN_A, call, "Read", args, 12) is .Finished(.Refused)
+    let cards = ledger.pending(20)
+    assert cards.len() == 2
+    assert cards[0].agent == "Orch"
+    assert cards[0].task_id == .Some("task-a")
+    assert cards[1].agent == "Worker"
+    assert ledger.decide(second, false, 20)
+    assert !ledger.decide(second, true, 20)
+    assert ledger.take_result(TURN_B, second, 20) is .Denied(.Declined)
+    assert ledger.decide(first, true, 21)
+    let .Allowed(original) = ledger.take_result(TURN_A, first, 21) else { assert false; return }
+    assert original.encode() == args.encode()
+    assert ledger.take_result(TURN_A, first, 21) is .Denied(.Closed)
+    assert ledger.ask(TURN_A, call, "Read", args, 22) is .Finished(.Refused)
+}
+
+test "approvals cancel only the named live turn and keep recent RPC precedences" {
+    let ledger = Ledger.new()
+    assert ledger.open_turn(TURN_A, "Orch", .Some("task-a"))
+    assert ledger.open_turn(TURN_B, "Worker", .Some("task-b"))
+    let rpc = RpcId.String("same")
+    let args = payload("target")?
+    let call = Call { rpc_id: .Some(rpc.clone()), tool_use_id: .Some("tool-1") }
+    ledger.cancel(TURN_A, rpc, 0)
+    assert ledger.ask(TURN_A, call, "Read", args, 1) is .Finished(.Closed)
+    let .Pending(other) = ledger.ask(TURN_B, call, "Read", args, 1) else { assert false; return }
+    assert ledger.take_result(TURN_B, other, 1) is .Waiting
+    let .Pending(first) = ledger.ask(TURN_A, call, "Read", args, 10000) else { assert false; return }
+    ledger.cancel(TURN_A, rpc, 10001)
+    assert ledger.take_result(TURN_A, first, 10001) is .Denied(.Closed)
+    assert !ledger.decide(first, true, 10001)
+    assert ledger.take_result(TURN_B, other, 10001) is .Waiting
+    let .Pending(retry) = ledger.ask(TURN_A, call, "Read", args, 20001) else { assert false; return }
+    ledger.withdraw(TURN_A, retry, 20002)
+    assert ledger.has_asked(TURN_A)
+    assert ledger.take_result(TURN_A, retry, 20002) is .Denied(.Closed)
+    assert ledger.ask(TURN_A, call, "Read", args, 20003) is .Pending(_)
+}
+
+test "approvals default deny at timeout, survive no turn close and count union pause time" {
+    let ledger = Ledger.new(50)
+    assert ledger.open_turn(TURN_A, "Orch", .None)
+    let args = payload("target")?
+    let call = Call {}
+    let .Pending(first) = ledger.ask(TURN_A, call, "Read", args, 10) else { assert false; return }
+    let .Pending(second) = ledger.ask(TURN_A, call, "Read", args, 20) else { assert false; return }
+    assert ledger.paused(TURN_A, 30) == 20
+    assert ledger.decide(first, false, 40)
+    assert ledger.pending(80).is_empty()
+    assert ledger.paused(TURN_A, 80) == 60
+    assert !ledger.decide(second, true, 80)
+    assert ledger.take_result(TURN_A, second, 80) is .Denied(.Expired)
+    let .Pending(third) = ledger.ask(TURN_A, call, "Read", args, 80) else { assert false; return }
+    assert ledger.decide(third, true, 81)
+    ledger.close_turn(TURN_A)
+    assert !ledger.is_open(TURN_A)
+    assert ledger.take_result(TURN_A, third, 81) is .Denied(.Closed)
+    assert ledger.ask(TURN_A, call, "Read", args, 81) is .Finished(.Closed)
+}
+
+test "approvals keep JSON RPC string and number IDs distinct and reject invalid calls" {
+    let ledger = Ledger.new()
+    assert ledger.open_turn(TURN_A, "Orch", .None)
+    let num = rpc_id(std.json.Value.parse("1")?)
+    let text = rpc_id(std.json.Value.parse("\"1\"")?)
+    assert num != text
+    assert rpc_id(std.json.Value.parse("true")?).is_none()
+    let args = payload("target")?
+    assert ledger.ask(TURN_A, Call {}, "", args, 0) is .Finished(.Refused)
+    assert ledger.ask(TURN_A, Call {}, "Read", std.json.Value.parse("[]")?, 0) is .Finished(.Refused)
+    assert ledger.ask(TURN_A, Call { rpc_id: num.clone() }, "Read", args, 0) is .Pending(_)
+    assert ledger.ask(TURN_A, Call { rpc_id: num.clone() }, "Read", args, 0) is .Finished(.Refused)
+    assert ledger.ask(TURN_A, Call { rpc_id: text.clone() }, "Read", args, 0) is .Pending(_)
+}
+
+priv fn tool_use(id: str) -> Call {
+    Call { tool_use_id: .Some(id.clone()) }
+}
+
+priv fn rpc(raw: str) -> RpcId fails { std.json.Bad, NotFound } {
+    let .Some(id) = rpc_id(std.json.Value.parse(raw)?) else { fail NotFound {} }
+    id
+}
+
+/// Opens a card or fails the test.
+priv fn card(mut ledger: Ledger, token: str, call: Call, text: str, now: u64) -> u64
+    fails { std.json.Bad, NotFound } {
+    let .Pending(id) = ledger.ask(token, call, "Bash", payload(text)?, now) else { fail NotFound {} }
+    id
+}
+
+priv fn outcome(submission: Submission) -> Option<Outcome> {
+    if submission is .Finished(done) { .Some(done) } else { .None }
+}
+
+priv fn two_turns() -> Ledger {
+    let ledger = Ledger.new()
+    assert ledger.open_turn(TURN_A, "A", .None)
+    assert ledger.open_turn(TURN_B, "B", .None)
+    ledger
+}
+
+test "approvals treat an identical later command as a new request" {
+    let ledger = two_turns()
+    let first = card(mut ledger, TURN_A, Call {}, "one", 0)?
+    let second = card(mut ledger, TURN_B, Call {}, "two", 0)?
+    assert ledger.decide(second, true, 1)
+    assert ledger.take_result(TURN_A, first, 1) is .Waiting
+    assert ledger.decide(first, false, 1)
+    assert !ledger.decide(first, true, 1)
+    let again = card(mut ledger, TURN_B, Call {}, "two", 2)?
+    assert again != second
+    assert ledger.take_result(TURN_B, again, 2) is .Waiting
+}
+
+test "approvals deny after one hour and ignore a late answer" {
+    assert ANSWER_LIMIT_MS == 60 * 60 * 1000
+    let ledger = two_turns()
+    let id = card(mut ledger, TURN_A, tool_use("t1"), "one", 5)?
+    assert ledger.take_result(TURN_A, id, ANSWER_LIMIT_MS + 4) is .Waiting
+    assert !ledger.decide(id, true, ANSWER_LIMIT_MS + 5)
+    assert ledger.pending(ANSWER_LIMIT_MS + 5).is_empty()
+    assert ledger.take_result(TURN_A, id, ANSWER_LIMIT_MS + 5) is .Denied(.Expired)
+    // An expired tool call is final, also for a withdrawal that comes too late.
+    assert outcome(ledger.ask(TURN_A, tool_use("t1"), "Bash", payload("one")?, ANSWER_LIMIT_MS + 6)) == .Some(.Refused)
+    let late = card(mut ledger, TURN_A, tool_use("t2"), "two", 0)?
+    ledger.withdraw(TURN_A, late, ANSWER_LIMIT_MS + 1)
+    assert outcome(ledger.ask(TURN_A, tool_use("t2"), "Bash", payload("two")?, ANSWER_LIMIT_MS + 1)) == .Some(.Refused)
+}
+
+test "approvals close cards when their turn ends or their client withdraws" {
+    let ledger = two_turns()
+    let id = card(mut ledger, TURN_A, Call {}, "one", 0)?
+    let other = card(mut ledger, TURN_B, Call {}, "other", 0)?
+    ledger.close_turn(TURN_A)
+    assert ledger.pending(1).len() == 1
+    assert !ledger.is_open(TURN_A)
+    assert !ledger.decide(id, true, 1)
+    assert ledger.take_result(TURN_A, id, 1) is .Denied(.Closed)
+    assert outcome(ledger.ask(TURN_A, Call {}, "Bash", payload("x")?, 1)) == .Some(.Closed)
+    assert outcome(ledger.ask("unknown", Call {}, "Bash", payload("x")?, 1)) == .Some(.Closed)
+
+    // A foreign turn cannot withdraw this card.
+    assert ledger.open_turn(TURN_A, "A", .None)
+    ledger.withdraw(TURN_A, other, 1)
+    assert ledger.take_result(TURN_B, other, 1) is .Waiting
+
+    // Nobody decided that call, so a reconnecting client may ask again.
+    let shown = card(mut ledger, TURN_B, tool_use("t1"), "x", 2)?
+    ledger.withdraw(TURN_B, shown, 3)
+    let retried = card(mut ledger, TURN_B, tool_use("t1"), "x", 4)?
+    assert ledger.decide(retried, true, 4)
+    assert ledger.take_result(TURN_B, retried, 4) is .Allowed(_)
+}
+
+test "approvals never give a repeated tool call a second card or decision" {
+    let ledger = two_turns()
+    let id = card(mut ledger, TURN_A, tool_use("t1"), "one", 0)?
+    // Even with other input, the card the operator is reading stays as is.
+    assert outcome(ledger.ask(TURN_A, tool_use("t1"), "Bash", payload("swapped")?, 0)) == .Some(.Refused)
+    let cards = ledger.pending(0)
+    assert cards.len() == 1
+    assert cards[0].input.encode() == payload("one")?.encode()
+    assert ledger.decide(id, false, 1)
+    assert outcome(ledger.ask(TURN_A, tool_use("t1"), "Bash", payload("one")?, 1)) == .Some(.Refused)
+
+    // IDs belong to one turn; another agent's equal ID is unrelated.
+    let other = card(mut ledger, TURN_B, tool_use("t1"), "one", 1)?
+    assert ledger.pending(1)[0].agent == "B"
+    assert ledger.decide(other, true, 1)
+    assert ledger.take_result(TURN_B, other, 1) is .Allowed(_)
+    assert outcome(ledger.ask(TURN_B, tool_use("t1"), "Bash", payload("one")?, 1)) == .Some(.Refused)
+}
+
+test "approvals refuse a second request with an RPC ID in flight without a card" {
+    let ledger = two_turns()
+    let one = Call { rpc_id: .Some(rpc("1")?), tool_use_id: .Some("t1") }
+    let two = Call { rpc_id: .Some(rpc("1")?), tool_use_id: .Some("t2") }
+    let id = card(mut ledger, TURN_A, one, "one", 0)?
+    assert outcome(ledger.ask(TURN_A, two, "Bash", payload("two")?, 0)) == .Some(.Refused)
+    assert ledger.pending(0).len() == 1
+    assert ledger.decide(id, true, 0)
+    // Refusal did not use up t2, and after the answer the ID may be reused.
+    let later = card(mut ledger, TURN_A, two, "two", 0)?
+    assert ledger.decide(later, false, 0)
+    assert ledger.take_result(TURN_A, later, 0) is .Denied(.Declined)
+}
+
+test "approvals apply duplicate requests and decisions exactly once" {
+    let ledger = two_turns()
+    let opened: Vec<u64> = []
+    for _ in 0..32 {
+        if ledger.ask(TURN_A, tool_use("t1"), "Bash", payload("one")?, 0) is .Pending(id) {
+            opened.push(id)
+        }
+    }
+    assert opened.len() == 1
+    let applied: u64 = 0
+    for n in 0..16 {
+        if ledger.decide(opened[0], n % 2 == 0, 0) {
+            applied += 1
+        }
+    }
+    assert applied == 1
+    assert ledger.take_result(TURN_A, opened[0], 0) is .Allowed(_)
+    assert ledger.take_result(TURN_A, opened[0], 0) is .Denied(.Closed)
+    assert ledger.pending(0).is_empty()
+}
+
+test "approvals close only the request of its own turn that a cancel names" {
+    let ledger = two_turns()
+    let number = card(mut ledger, TURN_A, Call { rpc_id: .Some(rpc("5")?) }, "number", 0)?
+    let text = card(mut ledger, TURN_A, Call { rpc_id: .Some(rpc("\"5\"")?) }, "text", 0)?
+    let _ = card(mut ledger, TURN_B, Call { rpc_id: .Some(rpc("5")?) }, "other", 0)?
+    let _ = card(mut ledger, TURN_B, Call {}, "unnamed", 0)?
+    ledger.cancel(TURN_A, rpc("6")?, 1)
+    ledger.cancel(TURN_B, rpc("6")?, 1)
+    ledger.cancel("not-a-turn", rpc("5")?, 1)
+    assert ledger.pending(1).len() == 4
+    ledger.cancel(TURN_A, rpc("5")?, 2)
+    assert !ledger.decide(number, true, 2)
+    assert ledger.take_result(TURN_A, text, 2) is .Waiting
+    assert ledger.pending(2).len() == 3
+    ledger.cancel(TURN_A, rpc("\"5\"")?, 3)
+    assert ledger.take_result(TURN_A, text, 3) is .Denied(.Closed)
+    // With no card left, the working-time limit of the turn runs again.
+    assert ledger.paused(TURN_A, 3) == 3
+    assert ledger.paused(TURN_A, 500) == 3
+    for request in ledger.pending(3) {
+        assert request.agent == "B"
+    }
+}
+
+test "approvals remember a bounded number of cancel notices for a short time" {
+    let ledger = two_turns()
+    let call = Call { rpc_id: .Some(rpc("1")?), tool_use_id: .Some("t1") }
+    ledger.cancel(TURN_A, rpc("1")?, 0)
+    for _ in 0..2 {
+        assert outcome(ledger.ask(TURN_A, call, "Bash", payload("late")?, 1)) == .Some(.Closed)
+    }
+    assert ledger.paused(TURN_A, 1) == 0
+    // Another turn, or a new request for the same tool call, may still ask.
+    let _ = card(mut ledger, TURN_B, call, "other", 1)?
+    let next = Call { rpc_id: .Some(rpc("2")?), tool_use_id: .Some("t1") }
+    let _ = card(mut ledger, TURN_A, next, "shown", 1)?
+    ledger.cancel(TURN_A, rpc("2")?, 2)
+    assert outcome(ledger.ask(TURN_A, next, "Bash", payload("shown")?, 3)) == .Some(.Closed)
+    // Later the ID may belong to a reconnected client. It needs a decision.
+    let reused = card(mut ledger, TURN_A, next, "reused", CANCEL_MEMORY_MS + 2)?
+    assert ledger.take_result(TURN_A, reused, CANCEL_MEMORY_MS + 2) is .Waiting
+
+    let now = 3 * CANCEL_MEMORY_MS
+    let long = "1".repeat(MAX_CANCEL_ID_BYTES + 1)
+    ledger.cancel(TURN_A, .String(long.clone()), now)
+    ledger.cancel(TURN_A, .Number(long.clone()), now)
+    let .Some(turn) = ledger.turns.lookup(TURN_A) else { assert false; return }
+    assert turn.cancellations.is_empty()
+    for id in 0..MAX_CANCEL_NOTICES + 5 {
+        ledger.cancel(TURN_A, .Number("$id"), now)
+        ledger.cancel(TURN_A, .Number("$id"), now)
+    }
+    let .Some(full) = ledger.turns.lookup(TURN_A) else { assert false; return }
+    assert full.cancellations.len() == MAX_CANCEL_NOTICES
+    assert full.cancellations[0].id == .Number("5")
+    let .Some(other) = ledger.turns.lookup(TURN_B) else { assert false; return }
+    assert other.cancellations.is_empty()
+}
+
+test "approvals deny a request that names no tool without a card" {
+    let ledger = two_turns()
+    for name in ["", " \n\t", "\u{a0}\u{2003}"] {
+        assert outcome(ledger.ask(TURN_A, tool_use("t1"), name, payload("x")?, 0)) == .Some(.Refused)
+    }
+    assert ledger.pending(0).is_empty()
+    assert ledger.paused(TURN_A, 9) == 0
+    let _ = card(mut ledger, TURN_A, tool_use("t1"), "x", 0)?
+}
+
+test "approvals pause the turn clock only while a card is open" {
+    let ledger = Ledger.new(100)
+    assert ledger.open_turn(TURN_A, "A", .None)
+    let one = card(mut ledger, TURN_A, Call {}, "one", 0)?
+    let _ = card(mut ledger, TURN_A, Call {}, "two", 20)?
+    assert ledger.decide(one, true, 40)
+    assert ledger.paused(TURN_A, 50) == 50
+    // The second card stops counting at its deadline, before anything expires it.
+    assert ledger.paused(TURN_A, 500) == 120
+    assert ledger.pending(500).is_empty()
+    assert ledger.paused(TURN_A, 500) == 120
+}
+
+test "approvals answer the client without approving anything by default" {
+    let args = std.json.Value.parse("{\"command\":\"echo hi\\n\",\"timeout\":7}")?
+    assert Completion.Allowed(args.clone()).reply() ==
+        .Some("{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"echo hi\\n\",\"timeout\":7}}")
+    assert Completion.Waiting.reply().is_none()
+    for denied in [Outcome.Allowed, Outcome.Declined, Outcome.Expired, Outcome.Closed, Outcome.Refused] {
+        assert (Completion.Denied(denied).reply() ?? "").starts_with("{\"behavior\":\"deny\",\"message\":")
+    }
+    assert (Completion.Denied(.Declined).reply() ?? "").contains("operator declined")
+}
+
+test "approvals show every input field with hidden characters spelled out" {
+    let request = Request { id: 7, agent: "A", task_id: .None, tool: "Bash",
+        input: std.json.Value.parse("{\"dangerouslyDisableSandbox\":true,\"command\":\"rm\\u001b[2J a\\u202eb\\u200b\\tc\"}")? }
+    let lines = request.display_lines()
+    assert lines.len() == 2
+    assert lines[0] == "command: rm\\u{1b}[2J a\\u{202e}b\\u{200b}\\tc"
+    assert lines[1] == "dangerouslyDisableSandbox: true"
+    let write = Request { input: std.json.Value.parse("{\"content\":\"a\\nb\\n\",\"file_path\":\"/tmp/a\"}")?, ..request }
+    assert std.json.encode(write.display_lines()) == "[\"file_path: /tmp/a\",\"content:\",\"  a\",\"  b\",\"  \"]"
+}

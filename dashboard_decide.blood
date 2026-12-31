@@ -1,0 +1,204 @@
+/// Views where the operator decides or changes a setting. The host draws them
+/// from its own data, also under `--watch`.
+namespace bus_station.dashboard
+
+pub struct ModelChoice {
+    /// "Claude" or "Codex".
+    pub provider: str,
+    pub id: str,
+    pub label: str,
+}
+
+pub struct RoleModel {
+    pub role: str,
+    pub model: ModelChoice,
+    /// Why this model cannot be used now; empty when it can.
+    pub warning: str,
+}
+
+pub struct ModelSettings {
+    pub roles: Vec<RoleModel>,
+    pub catalog: Vec<ModelChoice>,
+    /// Whether a choice outlives this station.
+    pub saved: bool,
+    pub note: str,
+    /// Where to read what this session recorded; empty when nothing is.
+    pub log: str = "",
+    pub active_limit: u64 = 20,
+    pub archived_limit: u64 = 20,
+}
+
+/// What one provider turn was given.
+@derive(Eq, std.Json)
+pub struct GivenTurn {
+    pub at: f64,
+    pub task: str,
+    pub text: str,
+    /// Whether the agent's instructions went with it.
+    pub instructed: bool,
+}
+
+/// What the station gave to one agent, the latest turn first.
+@derive(Eq, std.Json)
+pub struct AgentPrompts {
+    pub agent: str = "",
+    pub instructions: str = "",
+    pub turns: Vec<GivenTurn> = [],
+}
+
+priv fn turn_rows(data: Data, turn: GivenTurn, title: str, width: u64) -> Vec<Row> {
+    let task = if turn.task.is_empty() { "" } else { " · ${visible(turn.task, 80)}" }
+    let bare = if turn.instructed { "" } else { " · without instructions" }
+    let rows = wrap("$title · ${age(data.now, turn.at)}$task$bare", width, .None, .Some(.Cyan))
+    for line in turn.text.split("\n") { rows.append_move(wrap("  ${full(line)}", width, .None, .None)) }
+    rows.push(Row { text: "" })
+    rows
+}
+
+priv fn prompt_view(data: Data, prompts: AgentPrompts, agent: str, width: u64) -> Vec<Row> {
+    // Another agent's prompts stay until the next load.
+    if prompts.agent != agent { return [single("Loading…", width, .None, .Some(.Grey))] }
+    if prompts.turns.is_empty() {
+        return wrap("The station has not started a turn for this agent, so it gave no prompt.", width, .None, .Some(.Grey))
+    }
+    let rows = wrap("The CLI adds its own system prompt and project files, which the station does not see.", width, .None, .Some(.Grey))
+    rows.push(Row { text: "" })
+    rows.append_move(turn_rows(data, prompts.turns[0], "Latest message", width))
+    if !prompts.instructions.is_empty() {
+        rows.append_move(wrap("Instructions (system prompt)", width, .None, .Some(.Cyan)))
+        for line in prompts.instructions.split("\n") { rows.append_move(wrap("  ${full(line)}", width, .None, .None)) }
+        rows.push(Row { text: "" })
+    }
+    for i in 1..prompts.turns.len() { rows.append_move(turn_rows(data, prompts.turns[i], "Earlier message", width)) }
+    rows
+}
+
+priv fn choice_rows(seq: u64, choice: str, mark: str, width: u64) -> Vec<Row> {
+    let rows = wrap("$mark${full(choice)}", width, .Some(.Choice { seq, choice: choice.clone() }), .None)
+    if rows[0].text.starts_with(mark) {
+        rows[0].spans = [Span { end: mark.len(), tone: .Some(.Cyan) }]
+        if rows[0].text.len() > mark.len() { rows[0].spans.push(Span { end: rows[0].text.len(), tone: .None }) }
+    }
+    rows
+}
+
+priv fn question_view(data: Data, seq: u64, width: u64) -> Vec<Row> {
+    let .Some(question) = data.question(seq) else {
+        return [single("This question is no longer waiting.", width, .None, .Some(.Grey))]
+    }
+    let rows: Vec<Row> = []
+    for line in question_items(human_question(question.body)) { rows.append_move(question_line(line, width, .None)) }
+    rows.push(Row { text: "" })
+    if !question.choices.is_empty() { rows.push(single("Choose an answer", width, .None, .Some(.Cyan))) }
+    for choice in question.choices { rows.append_move(choice_rows(seq, choice, "▸ ", width)) }
+    rows.push(styled([part("↳ ", .Some(.Cyan)), part(if question.choices.is_empty() { "Answer this question" } else { "Other answer…" }, .None)],
+        width, .Some(.Reply { seq })))
+    rows.push(Row { text: "" })
+    let title = data.title(question.task)
+    rows.push(styled([part("TASK  ", .Some(.Grey)), part(visible(if title.is_empty() { "This task" } else { title }, 68), .None),
+        part("   ·   FROM  ", .Some(.Grey)), part(visible(question.asker, 32), .Some(.Grey))], width, .None))
+    rows
+}
+
+/// The revision that waits now, never a newer one of the same review.
+priv fn Data.review(data: Data, id: str, revision: str) -> Option<Review> {
+    for review in data.reviews {
+        if review.id == id && review.revision == revision { return .Some(review.clone()) }
+    }
+    .None
+}
+
+priv fn review_view(data: Data, id: str, revision: str, decide: bool, width: u64) -> Vec<Row> {
+    let .Some(review) = data.review(id, revision) else {
+        return [single("This revision is no longer pending.", width, .None, .Some(.Yellow))]
+    }
+    let rows = wrap(visible(review.title, 180), width, .None, .None)
+    rows.append_move(wrap("Revision ${full(revision)} · ${visible(review.submitter, 48)}", width, .None, .Some(.Grey)))
+    if !decide { return rows }
+    rows.push(Row { text: "" })
+    rows.append_move(review_rows(review.preview, width))
+    rows.push(Row { text: "" })
+    rows.append_move(wrap("Approve accepts this artifact revision only. It grants no command or tool permissions.", width, .None, .Some(.Grey)))
+    rows.append_move(wrap("Request changes sends your note to the author without approving.", width, .None, .Some(.Grey)))
+    rows.push(single("✓ Approve this revision", width, .Some(.Approve { id: id.clone(), revision: revision.clone() }), .Some(.Green)))
+    rows.push(single("↳ Request changes", width, open(.Feedback { id: id.clone(), revision: revision.clone() }), .Some(.Yellow)))
+    rows
+}
+
+priv fn settings_view(settings: ModelSettings, width: u64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for entry in settings.roles {
+        let model = entry.model
+        rows.push(single("${entry.role} · ${model.provider} / ${full(model.label)}", width,
+            open(.Models { role: entry.role.clone(), provider: model.provider.clone() }), .Some(.Cyan)))
+        if !entry.warning.is_empty() { rows.append_move(wrap(full(entry.warning), width, .None, .Some(.Yellow))) }
+        let other = if model.provider == "Codex" { "Claude" } else { "Codex" }
+        let offered = false
+        for choice in settings.catalog {
+            if choice.provider == other { offered = true }
+        }
+        if offered { rows.push(single("  ▸ Browse $other models", width, open(.Models { role: entry.role.clone(), provider: move other }), .Some(.Grey))) }
+    }
+    rows.append_move(wrap("Workers inherit their orchestrator’s model. Changes apply to new agents; Dispatcher uses them on its next turn.",
+        width, .None, .Some(.Grey)))
+    rows.push(single("Active agents · ${settings.active_limit}", width, open(.Limits { archived: false }), .Some(.Cyan)))
+    rows.push(single("Archived agents · ${settings.archived_limit}", width, open(.Limits { archived: true }), .Some(.Cyan)))
+    rows.append_move(wrap(if settings.saved { "These choices are saved across restarts." } else { "Changes in test data are not saved." }, width, .None, .Some(.Grey)))
+    if !settings.note.is_empty() { rows.append_move(wrap(full(settings.note), width, .None, .Some(.Grey))) }
+    if !settings.log.is_empty() { rows.append_move(wrap("Session log: ${full(settings.log)}", width, .None, .Some(.Grey))) }
+    rows
+}
+
+priv const LIMIT_CHOICES: [u64; 7] = [5, 10, 15, 20, 30, 40, 50]
+
+priv fn limits_view(settings: ModelSettings, archived: bool, width: u64) -> Vec<Row> {
+    let active = if archived { settings.archived_limit } else { settings.active_limit }
+    let rows: Vec<Row> = []
+    for value in LIMIT_CHOICES {
+        let selected = value == active
+        rows.push(single("${if selected { "●" } else { "○" }} $value${if selected { " · selected" } else { "" }}", width,
+            .Some(.Limit { archived, value }), .Some(if selected { .Green } else { .Text })))
+    }
+    rows.append_move(wrap(if archived {
+        "When more agents are archived, the oldest finished ones are stopped for good. Their history stays. A lower limit applies the next time agents are archived."
+    } else {
+        "No new agent starts above this number. The Dispatcher and archived agents do not count. A lower limit stops nobody."
+    }, width, .None, .Some(.Grey)))
+    rows
+}
+
+priv fn models_view(settings: ModelSettings, role: str, provider: str, width: u64) -> Vec<Row> {
+    let active = ""
+    for entry in settings.roles {
+        if entry.role == role && entry.model.provider == provider { active = entry.model.id.clone() }
+    }
+    let rows: Vec<Row> = []
+    for choice in settings.catalog {
+        if choice.provider != provider { continue }
+        let selected = choice.id == active
+        rows.push(single("${if selected { "●" } else { "○" }} ${visible(choice.label, 100)}${if selected { " · selected" } else { "" }}", width,
+            .Some(.Model { role: role.clone(), provider: provider.clone(), id: choice.id.clone() }), .Some(if selected { .Green } else { .Text })))
+    }
+    if rows.is_empty() { rows.push(single("No model catalog available", width, .None, .Some(.Yellow))) }
+    rows
+}
+
+/// Header and body of a view that only the host draws.
+priv fn host_view(data: Data, settings: ModelSettings, prompts: AgentPrompts, view: View, width: u64, height: u64) -> (Vec<Row>, Vec<Row>) {
+    match view {
+        .Question { seq } => (work_heading("Your Input Needed", .Yellow, width, height), question_view(data, seq, width)),
+        .Review { id, revision } => (work_heading("Review Preview", .Magenta, width, height), review_view(data, id, revision, true, width)),
+        .Feedback { id, revision } => (work_heading("Request Changes", .Text, width, height), review_view(data, id, revision, false, width)),
+        .Models { role, provider } => (settings_heading("$role · $provider Models", width, height), models_view(settings, role, provider, width)),
+        .Limits { archived } => (settings_heading(if archived { "Archived Agents" } else { "Active Agents" }, width, height), limits_view(settings, archived, width)),
+        .Prompt { agent } => (work_heading("Prompt · ${visible(agent, 80)}", .Text, width, height), prompt_view(data, prompts, agent, width)),
+        _ => (settings_heading("Bus Station  /  Settings", width, height), settings_view(settings, width)),
+    }
+}
+
+priv fn settings_heading(title: str, width: u64, height: u64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    if height >= 5 { rows.push(single(title, width, .None, .Some(.Cyan))) }
+    rows.push(single("‹ Esc back", width, .Some(.Back), .Some(.Grey)))
+    rows
+}

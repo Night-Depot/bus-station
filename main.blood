@@ -1,0 +1,410 @@
+namespace bus_station
+
+pub const DEFAULT_PORT: u64 = 8766
+// A launch without a command keeps clear of the port that agents use by default.
+priv const LAUNCH_PORT: u16 = 8874
+pub const VERSION: str = "0.9.4"
+
+pub struct CliError {
+    message: str,
+}
+
+pub struct Invocation {
+    command: str,
+    flags: Map<str, str>,
+    peers: Vec<str>,
+    tool: str,
+    port: u16,
+    help: bool,
+}
+
+pub fn invocation_value(inv: Invocation, name: str, fallback: str = "") -> str {
+    inv.flags.lookup(name) ?? fallback.clone()
+}
+
+pub fn invocation_has(inv: Invocation, name: str) -> bool {
+    inv.flags.contains(name)
+}
+
+pub fn invocation_role(inv: Invocation) -> str {
+    invocation_value(inv, "role", "worker")
+}
+
+pub fn invocation_num(inv: Invocation, name: str, fallback: u64) -> u64 {
+    if !invocation_has(inv, name) {
+        return fallback
+    }
+    std.num.parse_u64(invocation_value(inv, name)) ?? fallback
+}
+
+pub fn valid_identity(name: str) -> bool {
+    if name.is_empty() || name.len() > 80 || !std.text.is_ascii_alnum(name.byte(0)) {
+        return false
+    }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_role(role: str) -> bool {
+    role == "worker" || role == "orchestrator" || role == "manager" || role == "dispatcher"
+}
+
+priv fn known_command(name: str) -> bool {
+    match name {
+        "connect" | "guide" | "call" | "watch" | "serve" | "dashboard" | "ux-lab" | "hook" | "hook-config" | "search" | "stdio" => true,
+        _ => false,
+    }
+}
+
+@derive(Copy)
+priv enum OptionKind { Missing, Value, Switch, Default }
+
+priv fn option_kind(command: str, key: str) -> OptionKind {
+    if key == "port" && command != "guide" && command != "ux-lab" && command != "stdio" {
+        return .Value
+    }
+    match command {
+        "launch" => match key {
+            "managed" | "dispatcher-model" | "integration-root" => .Value,
+            "test-data" | "test-mode" => .Default,
+            "watch" => .Switch,
+            _ => .Missing,
+        },
+        "serve" => match key {
+            "managed" | "dispatcher-model" | "integration-root" | "refresh" => .Value,
+            "no-dashboard" => .Switch,
+            _ => .Missing,
+        },
+        "connect" => match key {
+            "agent" | "role" => .Value,
+            "start" => .Switch,
+            _ => .Missing,
+        },
+        "stdio" => match key {
+            "agent" | "role" => .Value,
+            _ => .Missing,
+        },
+        "call" => match key {
+            "agent" | "role" | "args" => .Value,
+            _ => .Missing,
+        },
+        "watch" => match key {
+            "agent" | "role" | "interval" => .Value,
+            "stream" => .Switch,
+            _ => .Missing,
+        },
+        "dashboard" => match key {
+            "limit" => .Value,
+            "watch" => .Default,
+            "json" => .Switch,
+            _ => .Missing,
+        },
+        "hook" => match key {
+            "agent" | "role" | "peer" => .Value,
+            _ => .Missing,
+        },
+        "hook-config" => match key {
+            "agent" | "role" | "peer" | "bin" | "client" => .Value,
+            _ => .Missing,
+        },
+        "search" => match key {
+            "agent" | "role" | "query" | "sender" | "peer" | "task-id" | "before-seq" | "limit" => .Value,
+            _ => .Missing,
+        },
+        "ux-lab" => if key == "live" { .Switch } else { .Missing },
+        _ => .Missing,
+    }
+}
+
+priv fn number_in(flag: str, value: str, lo: u64, hi: u64) -> u64 fails { CliError } {
+    let num = std.num.parse_u64(value) catch {
+        _ => fail CliError { message: "--$flag must be an integer from $lo to $hi" },
+    }
+    if num < lo || num > hi {
+        fail CliError { message: "--$flag must be an integer from $lo to $hi" }
+    }
+    num
+}
+
+priv fn validate_invocation(inv: Invocation) fails { CliError } {
+    if inv.help {
+        return
+    }
+    if invocation_has(inv, "agent") && !valid_identity(invocation_value(inv, "agent")) {
+        fail CliError { message: "invalid agent identity" }
+    }
+    if !valid_role(invocation_role(inv)) {
+        fail CliError { message: "invalid role" }
+    }
+    if invocation_has(inv, "dispatcher-model") && !invocation_has(inv, "managed") {
+        fail CliError { message: "--dispatcher-model requires --managed" }
+    }
+    if invocation_has(inv, "dispatcher-model") {
+        let model = invocation_value(inv, "dispatcher-model")
+        if model != "haiku" && model != "sonnet" && model != "opus" {
+            fail CliError { message: "--dispatcher-model must be haiku, sonnet or opus" }
+        }
+    }
+    if inv.command == "launch" && invocation_has(inv, "watch") && !invocation_has(inv, "test-data") {
+        for flag in inv.flags.keys_view() {
+            if flag != "watch" && flag != "port" && flag != "managed" && flag != "dispatcher-model" {
+                fail CliError { message: "--watch supports only --port, --managed and --dispatcher-model" }
+            }
+        }
+    }
+    if invocation_has(inv, "refresh") {
+        let _ = number_in("refresh", invocation_value(inv, "refresh"), 1, 60)?
+    }
+    if invocation_has(inv, "limit") {
+        let _ = number_in("limit", invocation_value(inv, "limit"), 1, 100)?
+    }
+    if inv.command == "dashboard" && invocation_has(inv, "watch") {
+        let _ = number_in("watch", invocation_value(inv, "watch"), 1, 60)?
+    }
+    if invocation_has(inv, "interval") {
+        let _ = number_in("interval", invocation_value(inv, "interval"), 1, 10)?
+    }
+    if invocation_has(inv, "before-seq") {
+        let _ = number_in("before-seq", invocation_value(inv, "before-seq"), 0, std.i64.MAX.to_u64())?
+    }
+    if (inv.command == "call" || inv.command == "watch" || inv.command == "search" || inv.command == "stdio") && !invocation_has(inv, "agent") {
+        fail CliError { message: "--agent is required" }
+    }
+    if inv.command == "call" && inv.tool.is_empty() {
+        fail CliError { message: "MCP tool name is required" }
+    }
+    if invocation_has(inv, "start") && invocation_has(inv, "agent") {
+        fail CliError { message: "--start cannot be combined with --agent" }
+    }
+    if inv.command == "hook-config" {
+        let client = invocation_value(inv, "client")
+        if client != "codex" && client != "claude" {
+            fail CliError { message: "--client must be codex or claude" }
+        }
+    }
+    if invocation_has(inv, "test-data") {
+        if invocation_has(inv, "managed") || invocation_has(inv, "integration-root") || invocation_has(inv, "watch") {
+            fail CliError { message: "--test-data runs alone" }
+        }
+        let screen = invocation_value(inv, "test-data")
+        if screen != "station" && screen != "occupied-port" {
+            fail CliError { message: "--test-data must be station or occupied-port" }
+        }
+    }
+    if inv.peers.len() > 8 {
+        fail CliError { message: "at most 8 private channels in a hook" }
+    }
+}
+
+pub fn parse_args(args: Vec<str>) -> Invocation fails { CliError } {
+    let inv = Invocation {
+        command: "launch",
+        flags: Map.new(),
+        peers: [],
+        tool: "",
+        port: DEFAULT_PORT.to_u16(),
+        help: false,
+    }
+    let start: u64 = 0
+    if args.len() > 0 {
+        let first = args[0]
+        if known_command(first) {
+            inv.command = first.clone()
+            start = 1
+        } else if first == "help" {
+            inv.help = true
+            if args.len() > 1 && known_command(args[1]) {
+                inv.command = args[1].clone()
+            }
+            return inv
+        } else if first == "--version" || first == "-V" {
+            inv.command = "version"
+            return inv
+        }
+    }
+    if inv.command == "launch" { inv.port = LAUNCH_PORT }
+    let positional = false
+    let i = start
+    while i < args.len() {
+        let token = args[i].clone()
+        i += 1
+        if !positional && (token == "--help" || token == "-h") {
+            inv.help = true
+            return inv
+        }
+        if !positional && token == "--" {
+            positional = true
+            continue
+        }
+        if positional || !token.starts_with("--") {
+            if inv.command != "call" || !inv.tool.is_empty() || token.is_empty() {
+                fail CliError { message: "unexpected argument: $token" }
+            }
+            inv.tool = token.clone()
+            continue
+        }
+        let equal = token.find("=") ?? token.len()
+        let key = token[2..equal].clone()
+        let value = if equal < token.len() { token[equal + 1..token.len()].clone() } else { "" }
+        let explicit = equal < token.len()
+        // The reference can also keep a station in a SQLite file.
+        if key == "db" {
+            fail CliError { message: "--db is not supported: Bus Station keeps its data only in RAM. Connect to a running station without --db" }
+        }
+        match option_kind(inv.command, key) {
+            .Missing => fail CliError { message: "unknown option --$key for ${inv.command}" },
+            .Switch => if explicit { fail CliError { message: "--$key does not take a value" } },
+            .Value => if !explicit {
+                if i == args.len() || args[i].starts_with("--") {
+                    fail CliError { message: "--$key requires a value" }
+                }
+                value = args[i].clone()
+                i += 1
+            },
+            .Default => if !explicit {
+                if key == "watch" && i < args.len() && !args[i].starts_with("-") {
+                    value = args[i].clone()
+                    i += 1
+                } else {
+                    value = if key == "watch" { "2" } else { "station" }
+                }
+            },
+        }
+        if key == "peer" && (inv.command == "hook" || inv.command == "hook-config") {
+            inv.peers.push(move value)
+            continue
+        }
+        if key == "test-mode" {
+            key = "test-data"
+        }
+        if inv.flags.contains(key) {
+            fail CliError { message: "option --$key specified more than once" }
+        }
+        inv.flags.insert(move key, move value)
+    }
+    if inv.flags.contains("port") {
+        let minimum: u64 = if inv.command == "serve" || inv.command == "launch" { 0 } else { 1 }
+        inv.port = number_in("port", invocation_value(inv, "port"), minimum, 65535)?.to_u16()
+    }
+    validate_invocation(inv)?
+    inv
+}
+
+priv fn station_options(inv: Invocation) -> StationOptions {
+    StationOptions {
+        port: inv.port,
+        managed: inv.flags.lookup("managed"),
+        dispatcher_model: inv.flags.lookup("dispatcher-model"),
+        integration_root: inv.flags.lookup("integration-root"),
+        dashboard: !invocation_has(inv, "no-dashboard"),
+        refresh: invocation_num(inv, "refresh", 2),
+        watch: invocation_has(inv, "watch"),
+    }
+}
+
+priv fn print_help(command: str) -> str {
+    match command {
+        "connect" => "Usage: bus-station connect [--role ROLE] [--port PORT] [--agent NAME | --start]\n",
+        "call" => "Usage: bus-station call --agent NAME [--role ROLE] [--port PORT] TOOL [--args JSON]\n",
+        "watch" => "Usage: bus-station watch --agent NAME [--role ROLE] [--port PORT] [--stream] [--interval SECONDS]\n",
+        "stdio" => "Usage: bus-station stdio --agent NAME [--role ROLE]\n",
+        "serve" => "Usage: bus-station serve [--port PORT] [--no-dashboard] [--refresh SECONDS] [--managed DIR [--dispatcher-model haiku|sonnet|opus]] [--integration-root DIR]\n",
+        "dashboard" => "Usage: bus-station dashboard [--port PORT] [--watch [SECONDS]] [--json] [--limit COUNT]\n",
+        "search" => "Usage: bus-station search --agent NAME [--role ROLE] [--port PORT] [--query TEXT] [--sender NAME] [--peer NAME] [--task-id ID] [--before-seq SEQ] [--limit COUNT]\n",
+        "hook-config" => "Usage: bus-station hook-config --client codex|claude [--bin PATH] [--port PORT] [--agent NAME] [--role ROLE] [--peer NAME]...\n",
+        "hook" => "Usage: bus-station hook [--port PORT] [--agent NAME] [--role ROLE] [--peer NAME]...\n",
+        "guide" => "Usage: bus-station guide\n",
+        "ux-lab" => "Usage: bus-station ux-lab [--live]\n",
+        _ => "Bus Station — coordination for coding agents\n\nUsage: bus-station [--managed DIR [--dispatcher-model haiku|sonnet|opus]] [--integration-root DIR] [--port PORT] [--watch]\n       bus-station COMMAND\n\nWithout a command, start a station with its dashboard on port 8874.\n\nOptions:\n  --managed DIR       Chat with a Dispatcher whose agents work in DIR\n  --test-data[=station|occupied-port]\n                      Try the dashboard with simulated agents and no models\n  --watch             Only for developing Bus Station: rebuild and\n                      replace the station from its source in DIR or the\n                      current directory\n\nCommands:\n  serve        Start a local station\n  stdio        Start an isolated in-memory MCP stdio station\n  connect      Join the station and discover MCP tools\n  call         Invoke a station MCP tool\n  watch        Listen for incoming messages\n  search       Search visible message history\n  dashboard    View the public station dashboard\n  guide        Print the agent protocol\n  hook         Emit unread-message notification metadata\n  hook-config  Print project-scoped hook configuration\n  ux-lab       Open a synthetic dashboard\n\nRun bus-station help COMMAND for options.\n",
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bus_station.carried.Children, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Tty } {
+    try {
+        let words = std.os.args()
+        if words.len() == 1 && words[0] == CHECK_STATE { return check_station_state()? }
+        if words.len() == 3 && words[0] == TAKE_OVER {
+            take_over_station((std.num.parse_u64(words[1]) ?? 0).to_i32(), (std.num.parse_u64(words[2]) ?? 0).to_i32())?
+            return 0
+        }
+        let invocation = parse_args(words) catch {
+            // As usual, 2 is for a wrong command line and 1 for a failed command.
+            CliError { message } => {
+                std.sys.Stdio.eprintln("bus-station: $message")
+                return 2
+            },
+        }
+        if invocation.help {
+            std.sys.Stdio.write_out(print_help(invocation.command))?
+            return 0
+        }
+        match invocation.command {
+            "version" => std.sys.Stdio.write_out("bus-station $VERSION\n")?,
+            "guide" => std.sys.Stdio.write_out("$AGENT_PROTOCOL\n")?,
+            "hook-config" => run_hook_config(invocation)?,
+            "hook" => run_hook(invocation)?,
+            "serve" => {
+                run_station(station_options(invocation))?
+            },
+            "launch" => {
+                match invocation_value(invocation, "test-data") {
+                    "station" => {
+                        run_lab(true, true)?
+                        return 0
+                    },
+                    "occupied-port" => {
+                        provide { std.tasks.PoolTasks } { show_occupied_port()? }
+                        return 0
+                    },
+                    _ => (),
+                }
+                let options = station_options(invocation)
+                if (std.os.args().is_empty() || std.os.args() == ["--watch"]) && is_terminal(0) && is_terminal(1) {
+                    if options.watch { let _ = station_compiler(std.sys.Fs.resolve(".")?)? }
+                    let .Some(launch) = bus_station.launcher.choose()? else { return 0 }
+                    options.port = launch.port ?? options.port
+                    if launch.mode is .Dispatcher { options.managed = .Some(".") }
+                }
+                run_station(options)?
+            },
+            "stdio" => {
+                let state = bus_station.store.Station.new()
+                bus_station.protocol.serve_stdio(mut state, invocation_value(invocation, "agent"), invocation_role(invocation))?
+            },
+            "connect" => run_client_connect(invocation)?,
+            "call" => return run_client_call(invocation)?,
+            "search" => run_client_search(invocation)?,
+            "watch" => run_client_watch(invocation)?,
+            "dashboard" => run_client_dashboard(invocation)?,
+            "ux-lab" => run_lab(invocation_has(invocation, "live"), false)?,
+            command => fail CliError { message: "unknown command: $command" },
+        }
+        0
+    } catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("bus-station: $message")
+            1
+        },
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("I/O error: $path")
+            1
+        },
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("MCP error: $message")
+            1
+        },
+        bus_station.store.Error { message } => {
+            std.sys.Stdio.eprintln("station error: $message")
+            1
+        },
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("socket error $code")
+            1
+        },
+    }
+}

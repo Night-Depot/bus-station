@@ -1,0 +1,177 @@
+namespace bus_station.store
+
+priv fn titled(body: str) -> str {
+    task_title(body, [])
+}
+
+test "titles emphasize only canonical tracker issue prefixes" {
+    assert task_title_reference("#5 — Update filters") == .Some("#5")
+    assert task_title_reference("#42") == .Some("#42")
+    assert task_title_reference("#5 handoff").is_none()
+    assert task_title_reference("Review #5 — Update filters").is_none()
+    assert task_title_reference("#5a — Update filters").is_none()
+}
+
+test "titles recognize explicit tickets and Jira URLs without fetching" {
+    assert titled("New task: BILL-247: Repair invoice rounding. Then write tests.") == "BILL-247 · Repair invoice rounding"
+    assert titled("https://secret.atlassian.net/browse/CCP-43?token=hidden") == "CCP-43"
+    assert titled("https://secret.atlassian.net/browse/CCP-43\nRefactor customer credits") == "CCP-43 · Refactor customer credits"
+    assert titled("Track refactor after migration https://jira.example/browse/CCP-44") == "CCP-44 · Track refactor after migration"
+    assert titled("Read RFC-400 and compare HTTP-200") == "Read RFC-400 and compare HTTP-200"
+}
+
+test "titles recognize pull requests without showing a private repo or URL" {
+    assert titled("https://github.com/private/project/pull/42/files#hidden") == "PR #42"
+    assert titled("https://gitlab.com/group/repo/-/merge_requests/17") == "PR #17"
+    assert titled("PR #52: Inspect refresh") == "PR #52 · Inspect refresh"
+    assert task_title_reference("PR #52 · Inspect refresh") == .Some("PR #52")
+}
+
+test "titles keep plain names and hide local paths and IDs" {
+    assert titled("New task: Numeric label. Then run another unrelated tool.") == "Numeric label"
+    assert titled("Task 4: draft") == "Task 4: draft"
+    assert titled("Labels fixture") == "Labels fixture"
+    assert titled("Нова задача: Налаштувати чергу. Подробиці") == "Налаштувати чергу"
+    assert titled("Fix status in /Users/person/Projects/private/src/main.rs task=371bf759-c7e8-42ae-8213-e4ac8ad9c2ea") == "Fix status in"
+    assert titled("/Users/person/Projects/ABC-123") == "Task"
+    assert titled("371bf759-c7e8-42ae-8213-e4ac8ad9c2ea") == "Task"
+    assert titled("371bf759c7e842ae8213e4ac8ad9c2ea") == "Task"
+    assert titled("Describe fixture\n\nLog mentions ABC-12") == "Describe fixture"
+    assert titled("Update labels <pasted_content data> ABC-92 </pasted_content>") == "Update labels"
+    assert titled("See the [board](https://example.test/x) now") == "See the board now"
+}
+
+test "titles take a reference from updates without overwriting or guessing" {
+    assert task_title("Repair report", ["Put this on CCP-23"]) == "CCP-23 · Repair report"
+    assert task_title("BR-9 Repair report", ["Put this on CCP-23"]) == "BR-9 · Repair report"
+    assert task_title("Repair report", ["CCP-23", "CCP-24"]) == "Repair report"
+    assert task_title_reference(titled("Review ABC-1 and DEF-2")).is_none()
+}
+
+test "titles consider the complete input before the label is clipped" {
+    let title = titled("Fix ${"Звіт ".repeat(30)} https://jira.example/browse/TICKET-89")
+    assert task_title_reference(title) == .Some("TICKET-89")
+    assert title.ends_with("Звіт…")
+    assert title_width(title) <= TITLE_WIDTH
+    let solid = titled("a".repeat(80))
+    assert solid == "${"a".repeat(54)}…"
+}
+
+test "titles use only updates the ledger attached to the same task" {
+    let s = routing_fixture()?
+    let _ = publish(mut s, "You", "r1", "New task: Labels fixture. Keep test values unchanged.", .Some("DispatchDesk"), .Some("first"), 100.0)?
+    let _ = assign_root(mut s, "DispatchDesk", "first", "Alpha", .None, 100.0)?
+    let _ = publish(mut s, "You", "r2", "APP-4: Task 4: draft", .Some("DispatchDesk"), .Some("second"), 100.0)?
+    let _ = assign_root(mut s, "DispatchDesk", "second", "Beta", .None, 100.0)?
+    // Plain chat metadata cannot rename a task until the ledger binds it.
+    let source = publish(mut s, "You", "u1", "Use https://jira.example/browse/CCP-204", .Some("DispatchDesk"), .Some("no-task"), 100.0)?
+    assert operator_tasks(s, "You")?[1].title == "Labels fixture"
+    dispatch_operator_followup(mut s, "DispatchDesk", source.seq, "first", 100.0)?
+    assert s.history[s.history.len() - 1].body == "Update queued for Alpha · CCP-204 · Labels fixture"
+    assert operator_tasks(s, "You")?[1].title == "CCP-204 · Labels fixture"
+    let _ = operator_followup(mut s, "You", "second", "u2", "Note CCP-999 in this task too", 100.0)?
+    assert operator_tasks(s, "You")?[0].title == "APP-4 · Task 4: draft"
+}
+
+priv fn title_root() -> (Station, str, Message) fails { Error, NotFound } {
+    let s = routing_fixture()?
+    let _ = publish(mut s, "You", "create", "переглянь всі відкриті PR і пофікси якщо треба", .Some("DispatchDesk"), .Some("review-a"), 100.0)?
+    let owner = allocate_child(mut s, "DispatchDesk", "orchestrator", "Review PRs", "review-a", 100.0)?
+    let _ = assign_root(mut s, "DispatchDesk", "review-a", owner, .None, 100.0)?
+    record_managed_launch(mut s, "DispatchDesk", owner, "review-a")?
+    let delivery = next_turn(s, owner)?
+    (move s, move owner, move delivery)
+}
+
+priv fn next_turn(s: Station, id: str) -> Message fails { Error, NotFound } {
+    let .Some(turn) = managed_next_private(s, id)? else { fail NotFound {} }
+    turn
+}
+
+priv fn visible_title(s: Station, task: str) -> str fails { Error, NotFound } {
+    for card in operator_tasks(s, "You")? {
+        if card.id == task {
+            return card.title.clone()
+        }
+    }
+    fail NotFound {}
+}
+
+test "title jobs refine twice without rewriting the request and ignore late results" {
+    let (s, a, assignment) = title_root()?
+    assert set_initial_semantic_title(mut s, "DispatchDesk", "review-a", "Рев’ю відкритих PR")
+    assert !set_initial_semantic_title(mut s, "DispatchDesk", "review-a", "Second guess")
+    assert visible_title(s, "review-a")? == "Рев’ю відкритих PR"
+    let .Some(early) = reserve_task_title_job(mut s, a, assignment, "Знайшов причину конфліктів у відкритих PR") else { assert false; return }
+    assert reserve_task_title_job(mut s, a, assignment, "Replayed turn").is_none()
+    assert early.context.owner_update == "Знайшов причину конфліктів у відкритих PR"
+    assert early.context.previous_title == .Some("Рев’ю відкритих PR")
+    assert !apply_task_title_job(mut s, "Alpha", early, "Чужа назва")
+    assert apply_task_title_job(mut s, a, early, "Розбір конфліктів PR")
+    assert visible_title(s, "review-a")? == "Розбір конфліктів PR"
+    assert !apply_task_title_job(mut s, a, early, "Повторний результат")
+
+    managed_ack_private(mut s, a, assignment.seq)?
+    let _ = operator_followup(mut s, "You", "review-a", "narrow", "OPS-42: перевір конфлікти в тестах", 100.0)?
+    let next = next_turn(s, a)?
+    assert visible_title(s, "review-a")? == "OPS-42 · Розбір конфліктів PR"
+    let .Some(late) = reserve_task_title_job(mut s, a, next, "Знайшов конфлікт у тестовому наборі") else { assert false; return }
+    assert late.context.operator_updates.len() == 1
+    assert !apply_task_title_job(mut s, a, late, "PR #99 · вигаданий номер")
+    assert apply_task_title_job(mut s, a, late, "Конфлікти тестового набору")
+    assert visible_title(s, "review-a")? == "OPS-42 · Конфлікти тестового набору"
+    managed_ack_private(mut s, a, next.seq)?
+    let _ = operator_followup(mut s, "You", "review-a", "third", "Третя репліка", 100.0)?
+    assert reserve_task_title_job(mut s, a, next_turn(s, a)?, "Перевірив наступний тестовий набір").is_none()
+    assert message_at(s, assignment.seq)?.body.contains("переглянь всі відкриті PR")
+    assert operator_tasks(s, "You")?[0].status == "assigned"
+}
+
+test "title jobs accept the reply after an operator answer as the second refinement" {
+    let (s, a, assignment) = title_root()?
+    let .Some(first) = reserve_task_title_job(mut s, a, assignment, "Знайшов два застарілі PR") else { assert false; return }
+    assert apply_task_title_job(mut s, a, first, "Застарілі PR")
+    let asked = ask_operator(mut s, a, "review-a", "stale-prs", "Що робити зі старими PR?", ["Закрити", "Оновити"], 100.0)?
+    let card = forward_private(mut s, "DispatchDesk", asked.seq, "You", .None, 100.0)?
+    managed_ack_private(mut s, a, assignment.seq)?
+    let _ = operator_choose_question(mut s, "You", card.seq, "choose", "Оновити", 100.0)?
+    let answer = next_turn(s, a)?
+    assert answer.request_id.starts_with("operator-answer-")
+    let .Some(second) = reserve_task_title_job(mut s, a, answer, "Оновлюю обидва старі PR до main") else { assert false; return }
+    assert apply_task_title_job(mut s, a, second, "Оновлення старих PR")
+    assert visible_title(s, "review-a")? == "Оновлення старих PR"
+}
+
+test "title jobs in flight are dropped by a reroute while other tasks keep theirs" {
+    let (s, a, assignment) = title_root()?
+    let _ = publish(mut s, "You", "other", "Fix export dates", .Some("DispatchDesk"), .Some("other-b"), 100.0)?
+    let other = allocate_child(mut s, "DispatchDesk", "orchestrator", "Dates", "other-b", 100.0)?
+    let _ = assign_root(mut s, "DispatchDesk", "other-b", other, .None, 100.0)?
+    record_managed_launch(mut s, "DispatchDesk", other, "other-b")?
+    let .Some(in_flight) = reserve_task_title_job(mut s, a, assignment, "Знайшов два застарілі PR") else { assert false; return }
+    let .Some(concurrent) = reserve_task_title_job(mut s, other, next_turn(s, other)?, "Export now keeps the timezone") else { assert false; return }
+    let _ = return_task(mut s, a, "review-a", assignment.seq, "Outside this scope", 100.0)?
+    finish_task_returns(mut s, a, 100.0)?
+    let next = allocate_child(mut s, "DispatchDesk", "orchestrator", "Review PRs", "review-a", 100.0)?
+    let _ = assign_root(mut s, "DispatchDesk", "review-a", next, .None, 100.0)?
+    assert !apply_task_title_job(mut s, a, in_flight, "Застаріла назва")
+    assert !apply_task_title_job(mut s, next, in_flight, "Застаріла назва")
+    assert apply_task_title_job(mut s, other, concurrent, "Export timezone dates")
+    assert visible_title(s, "review-a")?.starts_with("переглянь")
+    assert visible_title(s, "other-b")? == "Export timezone dates"
+}
+
+test "title jobs keep stale scopes, and unsafe text out" {
+    let (s, a, assignment) = title_root()?
+    assert !set_initial_semantic_title(mut s, "DispatchDesk", "review-a", "https://private.invalid/task")
+    assert !set_initial_semantic_title(mut s, "DispatchDesk", "review-a", "OPS-99 Invented reference")
+    assert !set_initial_semantic_title(mut s, "Alpha", "review-a", "Not a dispatcher")
+    assert semantic_title("one two three four five six seven").is_none()
+    assert semantic_title("two\nlines").is_none()
+    assert semantic_title("123 456").is_none()
+    assert semantic_title("  “Fix the parser.” ") == .Some("Fix the parser")
+    let .Some(stale) = reserve_task_title_job(mut s, a, assignment, "Перевірив тести та зібрав діагностику") else { assert false; return }
+    assert reserve_task_title_job(mut s, a, assignment, "credential xxxxx must remain private").is_none()
+    let _ = operator_followup(mut s, "You", "review-a", "supersede", "Додай окрему перевірку", 100.0)?
+    assert !apply_task_title_job(mut s, a, stale, "Застаріла назва")
+}

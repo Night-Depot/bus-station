@@ -1,0 +1,178 @@
+namespace bus_station.store
+
+test "store allocates station names while preserving explicit roles" {
+    let s = Station.new()
+    register(mut s, "Dispatcher", "worker", 100.0)?
+    assert allocate_name(mut s, "orchestrator", 100.0)? == "Stationmaster"
+    assert allocate_name(mut s, "worker", 100.0)? == "Express"
+    assert allocate_name(mut s, "worker", 100.0)? == "Shuttle"
+    assert registered(s, "Dispatcher", "worker")
+    assert !(try register(mut s, "Dispatcher", "manager", 100.0)).is_ok()
+    assert !(try register(mut s, "-invalid", "worker", 100.0)).is_ok()
+}
+
+test "store deduplicates publishes and keeps read and ACK cursors independent" {
+    let s = Station.new()
+    register(mut s, "A", "orchestrator", 100.0)?
+    register(mut s, "B", "orchestrator", 100.0)?
+    let m = publish(mut s, "A", "r1", "hello", .None, .Some("TASK-1"), 100.0)?
+    let duplicate = publish(mut s, "A", "r1", "hello", .None, .Some("TASK-1"), 101.0)?
+    assert duplicate.seq == m.seq
+    assert duplicate.created == 100.0
+    assert !(try publish(mut s, "A", "r1", "hello", .Some("B"), .Some("TASK-1"), 101.0)).is_ok()
+    assert !(try publish(mut s, "A", "r1", "changed", .None, .Some("TASK-1"), 101.0)).is_ok()
+    assert !(try publish(mut s, "A", "r1", "hello", .None, .None, 101.0)).is_ok()
+    assert read(s, "A", .None, 1)?.next_cursor == 1
+    assert read(s, "A", .None, 1)?.cursor == 0
+    assert ack(mut s, "A", 1, .None)? == 1
+    assert ack(mut s, "A", 0, .None)? == 1
+    assert read(s, "A", .None, 1)?.messages.is_empty()
+    assert read(s, "B", .None, 1)?.messages.len() == 1
+}
+
+test "store search is literal, Unicode case insensitive, exclusive and independent of ACK" {
+    let s = Station.new()
+    register(mut s, "A", "orchestrator", 100.0)?
+    register(mut s, "W", "worker", 100.0)?
+    let _ = publish(mut s, "A", "r1", "ЗАВДАННЯ: PR_100%", .None, .Some("T"), 100.0)?
+    let _ = publish(mut s, "A", "r2", "Завдання: PR-100", .None, .None, 100.0)?
+    let _ = publish(mut s, "A", "r3", "Завдання: PR_100% done", .None, .Some("T"), 100.0)?
+    let query = Search { query: .Some("завдання: pr_100%"), sender: .Some("A"), task_id: .Some("T"), limit: 1 }
+    let first = search(s, "W", query)?
+    assert first.messages[0].seq == 3
+    assert first.next_before_seq == .Some(3)
+    query.before_seq = first.next_before_seq
+    let second = search(s, "W", query)?
+    assert second.messages[0].seq == 1
+    assert second.next_before_seq == .None
+    assert read(s, "W", .None, 500)?.cursor == 0
+}
+
+test "private history reaches only its two parties, workers included" {
+    let s = Station.new()
+    register(mut s, "A", "orchestrator", 100.0)?
+    register(mut s, "B", "orchestrator", 100.0)?
+    register(mut s, "M", "manager", 100.0)?
+    register(mut s, "W", "worker", 100.0)?
+    let _ = publish(mut s, "A", "r1", "public text", .None, .None, 100.0)?
+    let _ = publish(mut s, "A", "r2", "private text", .Some("B"), .None, 100.0)?
+    let _ = publish(mut s, "M", "r3", "for the worker", .Some("W"), .None, 100.0)?
+    let p = public_snapshot(s, 100.0, 100)?
+    assert p.global_messages.len() == 1
+    let json = std.json.encode(p)
+    assert !json.contains("private text")
+    assert !json.contains("for the worker")
+    // A manual worker hears of its manager's message, reads it and moves on.
+    let events = pending_events(mut s, "W", 100.0)?
+    assert events.len() == 2 && events[1].peer == .Some("M")
+    assert hook_notice(mut s, "W", "s1", .Some("M"), false)?.messages.len() == 1
+    assert read(s, "W", .Some("M"), 10)?.messages[0].body == "for the worker"
+    assert search(s, "W", Search { peer: .Some("M") })?.messages.len() == 1
+    let _ = ack(mut s, "W", 3, .Some("M"))?
+    let _ = publish(mut s, "W", "r4", "on track", .Some("M"), .None, 100.0)?
+    assert read(s, "M", .Some("W"), 10)?.messages.len() == 2
+    // It has no way to the channel of two others.
+    assert !(try read(s, "W", .Some("A"), 1)).is_ok()
+    assert !std.json.encode(search(s, "W", Search { query: .Some("private") })?).contains("private text")
+    let readout = read(s, "B", .Some("A"), 1)?
+    assert readout.messages[0].body == "private text"
+    assert !(try ack(mut s, "B", 1, .Some("A"))).is_ok()
+    assert ack(mut s, "B", 2, .Some("A"))? == 2
+}
+
+test "store hook notice retries retain metadata and do not ACK" {
+    let s = Station.new()
+    register(mut s, "A", "orchestrator", 100.0)?
+    register(mut s, "B", "orchestrator", 100.0)?
+    let _ = publish(mut s, "A", "r1", "body must remain hidden", .Some("B"), .None, 100.0)?
+    let first = hook_notice(mut s, "B", "s1", .Some("A"), false)?
+    assert first.messages[0].sender == "A"
+    assert first.messages[0].seq == 1
+    assert first.ack == 0
+    assert !std.json.encode(first).contains("body must remain hidden")
+    assert hook_notice(mut s, "B", "s1", .Some("A"), false)?.messages.is_empty()
+    assert hook_notice(mut s, "B", "s1", .Some("A"), true)?.messages.len() == 1
+    assert read(s, "B", .Some("A"), 1)?.messages.len() == 1
+}
+
+test "store applies lease batches atomically and advances generations after release" {
+    let s = Station.new()
+    register(mut s, "A", "worker", 100.0)?
+    register(mut s, "B", "worker", 100.0)?
+    let _ = reserve_many(mut s, "B", ["Conflict.rs"], 60, 100.0)?
+    assert !(try reserve_many(mut s, "A", ["free", ".//conflict.rs"], 60, 100.0)).is_ok()
+    assert reservations(s, 100.0).len() == 1
+    let _ = reserve_many(mut s, "A", ["free", "src//file"], 60, 100.0)?
+    let good: Vec<Lock> = [Lock { path: "FREE", generation: 1 }, Lock { path: "src/file", generation: 1 }]
+    let bad = good.clone()
+    bad.push(Lock { path: "conflict.rs", generation: 1 })
+    assert !(try renew_many(mut s, "A", bad, 120, 110.0)).is_ok()
+    assert !(try release_many(mut s, "A", bad, 110.0)).is_ok()
+    for lease in reservations(s, 110.0) {
+        assert lease.expires == 160.0
+    }
+    let renewed = renew_many(mut s, "A", good, 120, 110.0)?
+    assert renewed[0].expires == 230.0
+    assert release_many(mut s, "A", good, 115.0)? == 2
+    assert reservations(s, 114.0).len() == 1
+    let new = reserve_many(mut s, "A", ["free", "src/file"], 60, 120.0)?
+    assert new[0].generation == 2
+    assert new[1].generation == 2
+    assert !(try renew_many(mut s, "A", good, 120, 120.0)).is_ok()
+    assert !(try reserve_many(mut s, "A", ["./.git/config"], 60, 120.0)).is_ok()
+    assert !(try reserve_many(mut s, "A", ["first", "FIRST"], 60, 120.0)).is_ok()
+}
+
+test "store transport polling differs from activity and neither renews a lease" {
+    let s = Station.new()
+    register(mut s, "A", "worker", 100.0)?
+    register(mut s, "B", "worker", 100.0)?
+    let _ = reserve_many(mut s, "B", ["lease"], 59, 100.0)?
+    let _ = pending_events(mut s, "B", 165.0)?
+    let seen = agents(s, 165.0)
+    assert !seen[0].online
+    assert seen[1].online
+    assert !seen[1].active
+    assert heartbeat(mut s, "B", 165.0)?.active
+    assert reservations(s, 165.0).is_empty()
+}
+
+test "store canonical normalization prevents reservation path aliases" {
+    let s = Station.new()
+    register(mut s, "A", "worker", 100.0)?
+    register(mut s, "B", "worker", 100.0)?
+    let _ = reserve_many(mut s, "A", ["café/한"], 60, 100.0)?
+    assert !(try reserve_many(mut s, "B", ["CAFE\u{301}/\u{1112}\u{1161}\u{11AB}"], 60, 100.0)).is_ok()
+    let lock = Lock { path: "cafe\u{301}/한", generation: 1 }
+    assert release_many(mut s, "A", [lock], 110.0)? == 1
+    assert reserve_many(mut s, "B", ["café/한"], 60, 110.0)?[0].generation == 2
+}
+
+test "store canonical normalization supports search across different combining orders" {
+    let s = Station.new()
+    register(mut s, "A", "worker", 100.0)?
+    let _ = publish(mut s, "A", "a", "Draft A\u{301}\u{323}", .None, .None, 100.0)?
+    let found = search(s, "A", Search { query: .Some("ạ\u{301}") })?
+    assert found.messages.len() == 1
+}
+
+test "store public snapshot has the reference shape without operator or private data" {
+    let s = routing_fixture()?
+    let _ = set_responsibility(mut s, "Alpha", "hidden scope", "hidden-task")?
+    let _ = publish(mut s, "You", "ask", "hidden request", .Some("DispatchDesk"), .Some("hidden-task"), 100.0)?
+    let _ = publish(mut s, "Alpha", "note", "open note", .None, .Some("hidden-task"), 100.0)?
+    let _ = reserve_many(mut s, "Alpha", ["a.txt"], 60, 100.0)?
+    let _ = reserve_many(mut s, "Alpha", ["z.txt", "b.txt"], 15, 100.0)?
+    let public = public_snapshot(s, 101.0, 10)?
+    assert [row.id.clone() for row in public.agents] == ["DispatchDesk", "Alpha", "Beta", "Delta", "Gamma"]
+    assert [lease.path.clone() for lease in public.reservations] == ["b.txt", "z.txt", "a.txt"]
+    assert public.global_messages.len() == 1
+    let text = std.json.encode(public)
+    assert text.contains("open note")
+    for secret in ["\"You\"", "hidden", "operator", "private"] {
+        assert !text.contains(secret)
+    }
+    let shown = operator_snapshot(s, 101.0, 10)?
+    assert shown.public.agents.any({ row => row.id == "You" })
+    assert shown.public.agents.any({ row => row.id == "Alpha" && row.responsibility == .Some("hidden scope") })
+}

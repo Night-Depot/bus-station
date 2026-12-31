@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Run install.sh with a temporary HOME: links, repeat, collision, uninstall."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+# Port 1 is closed: a test never writes to the real session log.
+os.environ["BUS_STATION_LOG_PORT"] = "1"
+
+PROJECT = Path(__file__).resolve().parent.parent
+
+
+def verify(binary):
+    with tempfile.TemporaryDirectory(prefix="bus-station-install-") as folder:
+        root, home = Path(folder) / "project", Path(folder) / "home"
+        (root / "build").mkdir(parents=True)
+        home.mkdir()
+        shutil.copy(PROJECT / "install.sh", root)
+        shutil.copytree(PROJECT / "skills", root / "skills")
+        shutil.copy(binary, root / "build/bus-station")
+        environment = os.environ | {"HOME": str(home)}
+
+        def install(*arguments):
+            return subprocess.run([root / "install.sh", *arguments], env=environment, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=30)
+
+        def names():
+            return sorted(str(path.relative_to(home)) for path in home.rglob("*") if not path.is_dir() or path.is_symlink())
+
+        links = [".agents/skills/bus-station", ".claude/skills/bus-station", ".local/bin/bus-station"]
+        for _ in range(2):
+            done = install("--skip-build")
+            assert done.returncode == 0 and "bus-station 0.9.4" in done.stdout, done
+            assert names() == links, names()
+        assert (home / links[0] / "SKILL.md").read_text().startswith("---\nname: bus-station\n")
+        assert install("--uninstall").returncode == 0 and names() == [], names()
+
+        # A file that the installer did not make stays, and nothing else is linked.
+        mine = home / links[2]
+        mine.write_text("mine")
+        refused = install("--skip-build")
+        assert refused.returncode == 1 and "Not overwriting" in refused.stderr, refused
+        assert names() == [links[2]] and mine.read_text() == "mine", names()
+        assert install("--uninstall").returncode == 0 and mine.read_text() == "mine"
+        assert install("--nonsense").returncode == 2
+    print("install.sh links, repeats and uninstalls only its own names, and overwrites nothing.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    verify(parser.parse_args().binary.resolve())

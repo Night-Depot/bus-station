@@ -1,0 +1,174 @@
+// Delivery of questions and answers between agents and the operator through
+// the Dispatcher. The stored messages alone decide every destination.
+namespace bus_station.store
+
+priv fn forward_id(seq: u64, target: str) -> str {
+    let hash = std.crypto.sha256(std.bytes.of_str(target))
+    let text = std.bytes.Bytes.new()
+    for i in 0..8 { text.push_hex(hash[i].to_u64(), 2, .Lower) }
+    "forward-$seq-${text.to_str() ?? ""}"
+}
+
+/// Forward a stored message unchanged to one permitted recipient.
+priv fn forward_original(mut s: Station, dispatcher: str, original: Message, target: str, task: Option<str>, now: f64)
+    -> Message fails { Error } {
+    let body = "FORWARD | from=${original.sender} | ref=${original.seq}\n${original.body}"
+    let msg = plan_post(s, dispatcher, channel(s, dispatcher, .Some(target.clone()))?,
+        forward_id(original.seq, target), body, task, now)?
+    if msg.seq > s.history.len() {
+        commit_post(mut s, msg)
+        if target == "You" && original.sender != "You" && task.is_some() && task == original.task_id && is_question(original.body) {
+            s.forwarded_questions.push(ForwardedQuestion {
+                dispatcher: dispatcher.clone(), original_seq: original.seq, forwarded_seq: msg.seq,
+            })
+        }
+    }
+    msg
+}
+
+/// Forward what an agent sent. A completion must come from the current owner,
+/// and an answer goes only to the agent whose question it answers.
+priv fn forward_from_agent(mut s: Station, dispatcher: str, original: Message, target: str,
+    related_task: Option<str>, now: f64) -> Message fails { Error } {
+    if original.sender == dispatcher || original.channel != pair(original.sender, dispatcher) {
+        fail Error { message: "message is not addressed to this Dispatcher" }
+    }
+    if target == "You" && original.task_id is .Some(task) {
+        if (starts_marked(original.body, "DONE |") || starts_marked(original.body, "RESULT |")) &&
+            (review_blocks(s, task) || !root_completion_allowed(s, dispatcher, task, original.sender)) {
+            fail Error { message: "stale or unapproved completion from a non-current root owner" }
+        }
+    }
+    if answer_destination(s, dispatcher, original.seq)? is .Some(asker) && asker != target {
+        fail Error { message: "ANSWER must be forwarded to its actual original question sender" }
+    }
+    forward_original(mut s, dispatcher, original, target, if related_task.is_some() { related_task } else { original.task_id }, now)?
+}
+
+/// The newest questions that this Dispatcher really forwarded to a recipient
+/// under this task before a message.
+priv fn questions_forwarded(s: Station, dispatcher: str, recipient: str, task: Option<str>, before: u64) -> Vec<Message> {
+    let found: Vec<Message> = []
+    let target = pair(dispatcher, recipient)
+    let index = std.num.min(before, s.history.len())
+    while index > 0 && found.len() < 64 {
+        index -= 1
+        let row = s.history[index]
+        if row.sender == dispatcher || row.channel != pair(row.sender, dispatcher) || !is_question(row.body) { continue }
+        let .Some(at) = s.requests.lookup("$dispatcher:${forward_id(row.seq, recipient)}") else { continue }
+        let copy = s.history[at]
+        if copy.channel == target && copy.task_id == task && copy.seq < before { found.push(row.clone()) }
+    }
+    found
+}
+
+/// Who asked the question that this ANSWER replies to: the exact reference, or
+/// the only question forwarded to its sender. None when it answers nothing
+/// known here. An ambiguous or wrong reference fails.
+pub fn answer_destination(s: Station, dispatcher: str, answer_seq: u64) -> Option<str> fails { Error } {
+    let answer = message_at(s, answer_seq)?
+    if answer.sender == "You" || !starts_marked(answer.body, "ANSWER |") { return .None }
+    check_role(s, dispatcher, "dispatcher", "dispatcher only")?
+    if answer.sender == dispatcher || answer.channel != pair(answer.sender, dispatcher) {
+        fail Error { message: "answer is not addressed to this Dispatcher" }
+    }
+    let questions = questions_forwarded(s, dispatcher, answer.sender, answer.task_id, answer.seq)
+    let text = trim_start_by(answer.body, { ch => std.text.is_whitespace(ch) })
+    let rest = trim_start_by(text["ANSWER |".len()..text.len()], { ch => std.text.is_whitespace(ch) })
+    if (try std.text.strip_prefix(rest, "ref=")).ok() is .Some(reference) {
+        let number = ""
+        for ch in reference.chars() {
+            if std.text.is_whitespace(ch) || ch == '|' { break }
+            number.push_char(ch)
+        }
+        let seq = std.num.parse_u64(number) catch {
+            _ => fail Error { message: "invalid ANSWER ref; use original forwarded question seq" },
+        }
+        for question in questions {
+            if question.seq == seq { return .Some(question.sender.clone()) }
+        }
+        fail Error { message: "ANSWER ref does not identify a question forwarded to this sender" }
+    }
+    if questions.len() > 1 {
+        fail Error { message: "ambiguous ANSWER: include ref=<original forwarded question seq>" }
+    }
+    if questions.is_empty() { .None } else { .Some(questions[0].sender.clone()) }
+}
+
+/// Deliver an operator reply under the task it relates to. Only the agent that
+/// asked, or the current owner, may receive it, and it answers one question.
+priv fn forward_operator_reply(mut s: Station, dispatcher: str, original: Message, target: str, related: str, now: f64)
+    -> Message fails { Error } {
+    let task: Option<str> = .Some(related.clone())
+    // An exact retry returns the first delivery, even once the question closed.
+    if was_sent(s, dispatcher, forward_id(original.seq, target)) {
+        return forward_original(mut s, dispatcher, original, target, task, now)?
+    }
+    if already_delivered(s, dispatcher, original.seq) || is_attached_source(s, original.seq) || is_root_source(s, original.seq) {
+        fail Error { message: "this operator message was already routed; it cannot be reused for another recipient or task" }
+    }
+    let prior = false
+    for index in 0..original.seq - 1 {
+        let row = s.history[index]
+        if row.channel == original.channel && row.sender == dispatcher && row.task_id == task { prior = true }
+    }
+    if !prior { fail Error { message: "related_task has no earlier operator-chat reference" } }
+    let owner = false
+    if s.routes.lookup(related) is .Some(route) && route.dispatcher == dispatcher {
+        if !active(route) && route.status != .Done {
+            fail Error { message: "related task is blocked or being rerouted; clarify the original task before new work" }
+        }
+        if s.declines.contains(decline_key(target, related)) {
+            fail Error { message: "recipient declined related task" }
+        }
+        owner = route_owned_by(route, target)
+    }
+    let questions = questions_forwarded(s, dispatcher, "You", task, original.seq)
+    let asked = questions.is_empty()
+    for question in questions {
+        if question.sender == target { asked = true }
+    }
+    if !asked { fail Error { message: "operator reply must go to its actual question sender" } }
+    let open: Vec<u64> = []
+    for link in s.forwarded_questions {
+        if link.dispatcher == dispatcher && link.forwarded_seq < original.seq &&
+            make_question(s, link, true)? is .Some(question) && question.task_id == related && question.asker == target {
+            open.push(question.seq)
+        }
+    }
+    if open.len() > 1 {
+        fail Error { message: "several questions from this agent are open; the operator must reply under the exact question" }
+    }
+    if open.is_empty() && !owner {
+        fail Error { message: "related reply has no open question from this recipient, and it is not the current owner" }
+    }
+    let msg = forward_original(mut s, dispatcher, original, target, task, now)?
+    // This delivery is the answer: close the question with it.
+    if !open.is_empty() { s.question_answers.insert(open[0], original.seq) }
+    msg
+}
+
+/// Send a plain chat reply to the agent whose question was the last Dispatcher
+/// message before it. False when it answers no question.
+pub fn dispatch_plain_answer(mut s: Station, dispatcher: str, seq: u64, now: f64) -> bool fails { Error } {
+    let source = operator_source(s, dispatcher, seq)?
+    if s.followups.contains(seq) || is_root_source(s, seq) { return false }
+    let last: u64 = 0
+    for index in 0..seq - 1 {
+        let row = s.history[index]
+        if row.channel == source.channel && row.sender == dispatcher { last = row.seq }
+    }
+    for link in s.forwarded_questions {
+        if link.dispatcher != dispatcher || link.forwarded_seq != last { continue }
+        let .Some(question) = make_question(s, link, false)? else { return false }
+        if s.question_answers.lookup(last) is .Some(recorded) { return recorded == seq }
+        if already_broadcast(s, dispatcher, seq) {
+            fail Error { message: "this message was already posted to Global Chat" }
+        }
+        let reply = plan_answer(s, link, question, source, now)?
+        commit_post(mut s, reply)
+        s.question_answers.insert(last, seq)
+        return true
+    }
+    false
+}

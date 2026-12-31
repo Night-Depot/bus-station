@@ -1,0 +1,321 @@
+namespace bus_station.store
+
+@derive(std.Json)
+priv struct ForwardedQuestion {
+    dispatcher: str
+    original_seq: u64
+    forwarded_seq: u64
+}
+
+@derive(std.Json)
+pub struct OperatorQuestion {
+    pub seq: u64
+    pub task_id: str
+    pub asker: str
+    pub body: str
+    pub choices: Vec<str>
+}
+
+priv fn validate_options(choices: Vec<str>) fails { Error } {
+    if choices.len() < 2 || choices.len() > 5 {
+        fail Error { message: "provide 2–5 response options" }
+    }
+    let seen: Set<str> = Set.new()
+    for choice in choices {
+        if choice.trim().is_empty() || choice.trim() != choice ||
+            std.text.char_count(choice) > 80 || has_control(choice) {
+            fail Error { message: "each option must be one short line" }
+        }
+        if !seen.insert(std.text.lower(choice)) {
+            fail Error { message: "response options must be distinct" }
+        }
+    }
+}
+
+pub fn ask_operator(mut s: Station, id: str, task: str, request_id: str, question: str,
+    choices: Vec<str>, now: f64) -> Message fails { Error } {
+    validate_task_id(.Some(task.clone()))?
+    if question.trim() != question || question.is_empty() || std.text.char_count(question) > 350 ||
+        has_control(question) {
+        fail Error { message: "question must be one concise line" }
+    }
+    validate_options(choices)?
+    let .Some(route) = review_scope(s, task, id) else {
+        fail Error { message: "ask_operator requires an assigned operator task in your scope" }
+    }
+    let ch = channel(s, id, .Some(route.dispatcher.clone()))?
+    let msg = plan_post(s, id, ch, request_id, "QUESTION | $question", .Some(task.clone()), now)?
+    if s.question_choices.lookup(msg.seq) is .Some(old) {
+        if std.json.encode(old) != std.json.encode(choices) {
+            fail Error { message: "question idempotency conflict" }
+        }
+        return msg
+    }
+    for forwarded in s.forwarded_questions {
+        if forwarded.original_seq == msg.seq {
+            fail Error { message: "cannot add options to an already forwarded question" }
+        }
+    }
+    check_open_turn(s, id)?
+    commit_post(mut s, msg)
+    s.question_choices.insert(msg.seq, choices.clone())
+    msg
+}
+
+/// Whether an agent asked this through ask_operator, so it needs no Dispatcher
+/// judgement before it goes to the operator.
+pub fn is_structured_operator_question(s: Station, dispatcher: str, seq: u64) -> bool {
+    let .Some(msg) = (try message_at(s, seq)).ok() else { return false }
+    s.question_choices.contains(seq) && msg.channel == pair(msg.sender, dispatcher)
+}
+
+/// Message markers have three readings. Questions match in any ASCII letter
+/// case, but only at the very start.
+priv fn starts_any_case(body: str, mark: str) -> bool {
+    body.len() >= mark.len() && std.text.eq_ignore_ascii_case(body[0..body.floor_char_boundary(mark.len())], mark)
+}
+
+priv fn is_question(body: str) -> bool {
+    starts_any_case(body, "QUESTION |") || starts_any_case(body, "REQUEST |")
+}
+
+/// A completion or answer is upper case and may follow any whitespace.
+priv fn starts_marked(body: str, mark: str) -> bool {
+    trim_start_by(body, { ch => std.text.is_whitespace(ch) }).starts_with(mark)
+}
+
+priv fn forwarded_to_operator(s: Station, dispatcher: str, original_seq: u64) -> Option<ForwardedQuestion> {
+    for row in s.forwarded_questions {
+        if row.dispatcher == dispatcher && row.original_seq == original_seq {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+priv fn root_completion_allowed(s: Station, dispatcher: str, task: str, id: str) -> bool {
+    if s.routes.lookup(task) is .Some(route) && route.dispatcher == dispatcher {
+        return route_owned_by(route, id) && (active(route) || route.status == .Done)
+    }
+    true
+}
+
+priv fn contains_quote(text: str) -> bool {
+    // Permit apostrophes between word characters in the prose surrounding
+    // quoted options.
+    let chars: Vec<std.text.Char> = []
+    for code in text.chars() {
+        chars.push(code)
+    }
+    for i in 0..chars.len() {
+        let code = chars[i]
+        if code == 34 || code == 96 || code == 0xAB || code == 0xBB ||
+            code == 0x201C || code == 0x201D {
+            return true
+        }
+        if code == 39 || code == 0x2019 {
+            if i == 0 || i + 1 >= chars.len() ||
+                !std.text.is_alphanumeric(chars[i - 1]) ||
+                !std.text.is_alphanumeric(chars[i + 1]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn find_last(text: str, key: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let start: u64 = 0
+    while start < text.len() {
+        let next = (try text.find_from(key, start)).ok()
+        let .Some(at) = next else { break }
+        found = .Some(at)
+        start = at + key.len()
+    }
+    found
+}
+
+priv fn quoted_option(text: str, left: bool) -> Option<str> {
+    let trimmed = text.trim()
+    for marks in [("'", "'"), ("\"", "\""), ("«", "»"), ("`", "`")] {
+        let (open, close) = marks
+        if !trimmed.ends_with(close) {
+            continue
+        }
+        let core = trimmed[0..trimmed.len() - close.len()]
+        let start = if left {
+            let .Some(at) = find_last(core, open) else { continue }
+            let before = core[0..at].trim_end()
+            if contains_quote(before) || before.contains(" or ") || before.contains(" або ") ||
+                before.ends_with(",") || before.ends_with("/") || before.ends_with(";") {
+                continue
+            }
+            at + open.len()
+        } else {
+            if !core.starts_with(open) { continue }
+            open.len()
+        }
+        let value = core[start..core.len()]
+        if !value.contains(open) && !value.contains(close) {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+priv fn legacy_options(question: str) -> Vec<str> {
+    let .Some(mark) = (try question.find("?")).ok() else { return [] }
+    let rest = question[mark + 1..question.len()]
+    if rest.contains("?") || rest.contains("？") || contains_quote(rest) {
+        return []
+    }
+    let line = question[0..mark]
+    for separator in [" or ", " або "] {
+        let .Some(at) = find_last(line, separator) else { continue }
+        let .Some(left) = quoted_option(line[0..at], true) else { return [] }
+        let .Some(right) = quoted_option(line[at + separator.len()..line.len()], false) else { return [] }
+        let result: Vec<str> = [left.clone(), right.clone()]
+        if (try validate_options(result)).is_ok() {
+            return result
+        }
+        return []
+    }
+    []
+}
+
+/// An unanswered question nobody is waiting on any more: its task ended or was
+/// rerouted, or its asker stopped or lost the scope that allowed the question.
+/// A completion after the question counts even if the task was reopened since.
+priv fn question_withdrawn(s: Station, dispatcher: str, question_seq: u64, task_id: Option<str>,
+    asker: str) -> bool {
+    if stopped_managed(s, asker) {
+        return true
+    }
+    let .Some(task) = task_id else { return false }
+    if s.declines.contains(decline_key(asker, task)) {
+        return true
+    }
+    if s.routes.lookup(task) is .Some(route) && route.dispatcher == dispatcher {
+        if !active(route) || completed_after(s, route, question_seq, retires_questions) {
+            return true
+        }
+    }
+    s.question_choices.contains(question_seq) && review_scope(s, task, asker).is_none()
+}
+
+/// An upper-case completion after spaces, tabs or line breaks only.
+priv fn retires_questions(body: str) -> bool {
+    trim_start_by(body, { ch => in_set(ch, " \t\n\r") }).starts_with("DONE |")
+}
+
+/// Whether the current owner sent such a completion after this message.
+priv fn completed_after(s: Station, route: Route, seq: u64, is_completion: str -> bool) -> bool {
+    let .Some(owner) = route.owner else { return false }
+    let target = pair(owner, route.dispatcher)
+    for index in seq..s.history.len() {
+        let row = s.history[index]
+        if row.sender == owner && row.channel == target && row.task_id == .Some(route.task_id.clone()) &&
+            is_completion(row.body) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_question(s: Station, link: ForwardedQuestion, only_open: bool) -> Option<OperatorQuestion>
+    fails { Error } {
+    let answered = s.question_answers.contains(link.forwarded_seq)
+    if only_open && answered {
+        return .None
+    }
+    let original = message_at(s, link.original_seq)?
+    let .Some(task) = original.task_id else { return .None }
+    let structured = s.question_choices.lookup(original.seq)
+    if !answered && question_withdrawn(s, link.dispatcher, original.seq, original.task_id, original.sender) {
+        return .None
+    }
+    let body = if structured.is_some() {
+        std.text.strip_prefix(original.body, "QUESTION | ") ?? original.body.clone()
+    } else {
+        original.body.clone()
+    }
+    let choices = structured ?? legacy_options(original.body)
+    .Some(OperatorQuestion { seq: link.forwarded_seq, task_id: task.clone(),
+        asker: original.sender.clone(), body: move body, choices: move choices })
+}
+
+pub fn operator_questions(s: Station, id: str) -> Vec<OperatorQuestion> fails { Error } {
+    operator_only(s, id)?
+    let result: Vec<OperatorQuestion> = []
+    let index = s.forwarded_questions.len()
+    while index > 0 && result.len() < 50 {
+        index -= 1
+        let link = s.forwarded_questions[index]
+        if link.dispatcher == "DispatchDesk" && make_question(s, link, true)? is .Some(question) {
+            result.push(question.clone())
+        }
+    }
+    result
+}
+
+pub fn is_attached_source(s: Station, seq: u64) -> bool {
+    if s.followups.contains(seq) {
+        return true
+    }
+    for source in s.question_answers.values_view() {
+        if source == seq {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plan_answer(s: Station, link: ForwardedQuestion, question: OperatorQuestion, source: Message, now: f64,
+    offset: u64 = 0) -> Message fails { Error } {
+    plan_post(s, link.dispatcher, pair(link.dispatcher, question.asker), "operator-answer-${question.seq}",
+        "ANSWER | ref=${link.original_seq} | from=You\n${source.body}", .Some(question.task_id.clone()), now, offset)?
+}
+
+priv fn answer_question(mut s: Station, id: str, question_seq: u64, request_id: str, body: str,
+    choice_only: bool, now: f64) -> Message fails { Error } {
+    operator_only(s, id)?
+    for link in s.forwarded_questions {
+        if link.forwarded_seq != question_seq || link.dispatcher != "DispatchDesk" {
+            continue
+        }
+        let .Some(question) = make_question(s, link, false)? else {
+            fail Error { message: "question no longer belongs to an active task in this chat" }
+        }
+        if choice_only && !question.choices.contains(body) {
+            fail Error { message: "that option is not available on this question" }
+        }
+        let task: Option<str> = .Some(question.task_id.clone())
+        let source = plan_post(s, id, pair(id, link.dispatcher), request_id, body, task, now)?
+        if s.question_answers.lookup(question_seq) is .Some(previous) {
+            if source.seq != previous {
+                fail Error { message: "question already answered" }
+            }
+            return source
+        }
+        if source.seq <= s.history.len() {
+            fail Error { message: "answer requires a new operator chat message" }
+        }
+        let reply = plan_answer(s, link, question, source, now, 1)?
+        commit_post(mut s, source)
+        commit_post(mut s, reply)
+        s.question_answers.insert(question_seq, source.seq)
+        return source
+    }
+    fail Error { message: "question no longer belongs to an active task in this chat" }
+}
+
+pub fn operator_answer_question(mut s: Station, id: str, question_seq: u64, request_id: str, body: str,
+    now: f64) -> Message fails { Error } {
+    answer_question(mut s, id, question_seq, request_id, body, false, now)?
+}
+
+pub fn operator_choose_question(mut s: Station, id: str, question_seq: u64, request_id: str, choice: str,
+    now: f64) -> Message fails { Error } {
+    answer_question(mut s, id, question_seq, request_id, choice, true, now)?
+}

@@ -1,0 +1,127 @@
+/// Managed child agents: the host side of the `spawn_agent` tool.
+namespace bus_station.protocol
+
+@derive(std.Json)
+priv struct SpawnArgs {
+    role: str,
+    scope: str,
+    task_id: str,
+    body: str,
+    worker_model: Option<str> = .None,
+    spec_review_id: Option<str> = .None,
+    spec_revision: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct Spawned {
+    identity: str,
+    role: str,
+    parent: str,
+    task_id: str,
+    responsibility: str,
+}
+
+priv fn refuse(message: str) fails { bus_station.store.Error } {
+    fail bus_station.store.Error { message: message.clone() }
+}
+
+/// The host keeps a running agent online. One that stopped after a failed turn
+/// goes offline and gives up its place. The Dispatcher needs none, and archived
+/// agents have a limit of their own.
+priv fn active_agents(station: bus_station.store.Station, now: f64) -> u64 {
+    let count: u64 = 0
+    for fact in bus_station.store.agent_facts(station, now) {
+        let row = fact.row
+        if row.managed && row.online && row.id != DISPATCHER && !fact.archived && row.status != .Some("stopped") { count += 1 }
+    }
+    count
+}
+
+/// Refuse a root task before an identity is allocated for it.
+priv fn check_root_task(station: bus_station.store.Station, dispatcher: str, task: str)
+    fails { bus_station.store.Error } {
+    let original = bus_station.store.search(station, dispatcher,
+        bus_station.store.Search { sender: .Some("You"), peer: .Some("You"), task_id: .Some(task.clone()), limit: 1 })?
+    if original.messages.is_empty() { refuse("Dispatcher spawn requires the original user task_id")? }
+    for card in bus_station.store.dispatcher_task_cards(station, dispatcher)? {
+        if card.id == task && card.status != "returned" {
+            refuse("task already assigned, not ready for return, or retry limit reached")?
+        }
+    }
+}
+
+/// Allocate a child and deliver its assignment. The supervisor starts the
+/// child on its next step.
+priv fn spawn_child(mut station: bus_station.store.Station, parent: str, args: SpawnArgs, limit: u64, now: f64) -> Spawned
+    fails { bus_station.store.Error } {
+    if args.spec_review_id.is_some() != args.spec_revision.is_some() {
+        refuse("spec_review_id and spec_revision must be provided together")?
+    }
+    if !bus_station.store.is_managed(station, DISPATCHER) { refuse("managed mode disabled")? }
+    if args.body.trim().is_empty() || args.body.len() > 60000 { refuse("assignment must contain 1–60000 bytes")? }
+    bus_station.store.can_spawn(station, parent, args.role)?
+    let spec: Option<bus_station.store.ApprovedSpec> = .None
+    if args.spec_review_id is .Some(id) && args.spec_revision is .Some(revision) {
+        spec = .Some(bus_station.store.ApprovedSpec { review_id: id.clone(), revision: revision.clone() })
+    }
+    let managed_manager = bus_station.store.check_manager_delegation(station, parent, args.task_id, spec)?
+    if spec.is_some() && !managed_manager {
+        refuse("only a managed Manager supplies an approved spec for delegation")?
+    }
+    if active_agents(station, now) >= limit {
+        refuse("active agent limit reached ($limit); route to an existing agent, or ask the operator to archive finished agents or raise the limit in Settings")?
+    }
+    let root = parent == DISPATCHER
+    if root { check_root_task(station, parent, args.task_id)? }
+    let child = bus_station.store.allocate_child(mut station, parent, args.role, args.scope, args.task_id, now)?
+    try {
+        if root {
+            // The ledger delivers the operator's own text, not the caller's copy.
+            let _ = bus_station.store.assign_root(mut station, parent, args.task_id, child, .None, now)?
+        } else {
+            let _ = bus_station.store.publish_managed_assignment(mut station, parent, child, args.task_id, args.body, spec, now)?
+        }
+        bus_station.store.record_managed_launch(mut station, parent, child, args.task_id)?
+    } catch {
+        e => {
+            bus_station.store.set_managed_status(mut station, child, "stopped")?
+            fail e
+        },
+    }
+    Spawned { identity: child.clone(), role: args.role.clone(), parent: parent.clone(), task_id: args.task_id.clone(), responsibility: args.scope.clone() }
+}
+
+/// The model of a new child: the one its orchestrator named, its parent's for a
+/// worker, or the one in Settings.
+priv fn child_model(app: StationApp, parent: str, args: SpawnArgs) -> bus_station.model_config.Model
+    fails { bus_station.CliError } {
+    if args.worker_model is .Some(choice) {
+        if args.role != "worker" || !bus_station.store.registered(app.station, parent, "orchestrator") {
+            fail bus_station.CliError { message: "only an orchestrator can choose a worker model" }
+        }
+        return app.settings.offered(choice)?
+    }
+    if args.role == "worker" && app.agent_models.lookup(parent) is .Some(model) { return model.clone() }
+    app.settings.checked(if args.role == "manager" { .Manager } else { .Orchestrator })?
+}
+
+priv fn spawn_managed(mut app: StationApp, parent: str, args: SpawnArgs, now: f64) -> Spawned
+    fails { bus_station.store.Error } {
+    let model = child_model(app, parent, args) catch {
+        bus_station.CliError { message } => fail bus_station.store.Error { message },
+    }
+    let child = spawn_child(mut app.station, parent, args, app.settings.limits.active, now)?
+    app.agent_models.insert(child.identity.clone(), move model)
+    child
+}
+
+/// Handler of the `spawn_agent` tool.
+priv fn spawn_agent(mut app: StationApp, parent: str, call: mcp.Tool.Call, now: f64) -> mcp.Tool.Result {
+    try {
+        mcp.Tool.Result.structured(spawn_managed(mut app, parent, call.decode<SpawnArgs>()?, now)?)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => bad_arguments(std.json.Bad { at, field, expected, found }),
+        bus_station.store.Error { message } => mcp.Tool.Result.error(message),
+        mcp.Error { message, .. } => mcp.Tool.Result.error(message),
+    }
+}

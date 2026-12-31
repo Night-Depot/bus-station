@@ -1,0 +1,51 @@
+/// What a view draws from one operator snapshot.
+namespace bus_station.dashboard
+
+/// A larger window than this gets blank space, not more rows.
+pub const MAX_SIDE: u64 = 1000
+
+/// What to draw. `width` is the room of the view itself. The board is drawn
+/// only beside or above the chat, so elsewhere it has no rows.
+pub struct Request {
+    pub view: View,
+    pub expanded: Vec<u64>,
+    pub width: u64,
+    pub height: u64,
+    pub board_width: u64,
+    pub board_rows: u64,
+    pub endpoint: str,
+    pub snapshot: std.json.Value,
+}
+
+pub struct Frame {
+    pub board: Vec<Row>,
+    pub header: Vec<Row>,
+    pub body: Vec<Row>,
+}
+
+/// Draw one view from a snapshot.
+pub fn draw(request: Request) -> Frame {
+    let data = Data.read(request.snapshot)
+    let expanded: Set<u64> = Set.new()
+    for seq in request.expanded { let _ = expanded.insert(seq) }
+    let width = std.num.max<u64>(request.width, 1)
+    let frame = Frame { board: embedded(data, request.endpoint, request.board_width, request.board_rows), header: [], body: [] }
+    match request.view {
+        .Owner => {
+            frame.header.push(single(if request.height >= 6 { "Chat with Dispatcher" } else { "Dispatcher" }, width, .None, .Some(.Cyan)))
+            frame.body = chat_rows(data, width, expanded)
+        },
+        .Overview => {
+            frame.header = heading(data, request.endpoint, width)
+            let used = std.num.min(request.height, frame.header.len() + 1)
+            frame.body = sections(data, width, request.height - used)
+        },
+        _ => {
+            let (header, body) = list_view(data, request.view, request.endpoint, width, request.height, expanded)
+            frame.header = move header
+            frame.body = move body
+        },
+    }
+    frame.header.truncate(request.height)
+    frame
+}

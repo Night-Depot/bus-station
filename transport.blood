@@ -1,0 +1,338 @@
+/// HTTP/1.1 over IPv4 loopback. The station owns all application state.
+namespace bus_station.transport
+
+pub struct Error {
+    pub message: str,
+}
+
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct Request {
+    pub method: str,
+    pub target: str,
+    pub headers: Vec<Header>,
+    pub body: str,
+}
+
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<Header> = [],
+    pub body: str = "",
+}
+
+pub struct Time {
+    pub wall_seconds: f64,
+    pub monotonic_ms: u64,
+}
+
+pub enum Action {
+    Reply(Response),
+    Stream,
+}
+
+pub struct Delivery {
+    pub connection: http.ConnId,
+    pub data: str,
+    pub close: bool = true,
+}
+
+/// The reactor invokes all application callbacks serially. A wait may open SSE
+/// and let later ticks deliver its reply without blocking any other request.
+pub trait App {
+    fn dispatch(mut app: Self, connection: http.ConnId, req: Request, now: Time) -> Action
+    fn tick(mut app: Self, now: Time) -> Vec<Delivery>
+    fn disconnected(mut app: Self, connection: http.ConnId, now: Time)
+}
+
+priv const BODY_LIMIT: u64 = 16 * 1024 * 1024
+/// An approved prompt returns its input as JSON inside a JSON string, which can
+/// double it.
+priv const REPLY_LIMIT: u64 = 2 * BODY_LIMIT + 64 * 1024
+priv const MAX_CONNECTIONS: u64 = 128
+
+priv fn lookup(headers: Vec<Header>, name: str) -> Option<str> {
+    let key = std.text.ascii_lower_str(name)
+    for header in headers {
+        if std.text.ascii_lower_str(header.name) == key {
+            return .Some(header.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Request.header(req: Request, name: str) -> Option<str> {
+    lookup(req.headers, name)
+}
+
+pub fn Response.header(res: Response, name: str) -> Option<str> {
+    lookup(res.headers, name)
+}
+
+priv fn method_of(method: str) -> http.Method fails { Error } {
+    match method {
+        "GET" => .Get,
+        "HEAD" => .Head,
+        "POST" => .Post,
+        "DELETE" => .Delete,
+        _ => fail Error { message: "unsupported station HTTP method" },
+    }
+}
+
+priv fn client_error(err: http.ClientError) -> Error {
+    Error { message: err.describe() }
+}
+
+pub fn request(port: u16, method: str, target: str, headers: Vec<Header>, body: str, timeout_ms: u64 = 5000) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !target.starts_with("/") || target.starts_with("//") {
+        fail Error { message: "expected a station-relative HTTP request target" }
+    }
+    let timeout = std.num.clamp<u64>(timeout_ms, 1, 60_000)
+    let connect_ms = std.num.min<u64>(timeout, 2000)
+    let req = http.ClientRequest.new(method_of(method)?, "http://127.0.0.1:$port$target")
+    req.timeout = http.ClientTimeout { connect_ms, headers_ms: timeout, total_ms: timeout, idle_ms: timeout }
+    if !body.is_empty() {
+        req.body = .Bytes { data: std.bytes.of_str(body) }
+    }
+    for header in headers {
+        req.headers.append(header.name, header.value) catch {
+            _ => fail Error { message: "invalid station HTTP request header" },
+        }
+    }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let socket_timeout = std.os.Timespec {
+        sec: (connect_ms / 1000).to_i64(),
+        nsec: ((connect_ms % 1000) * 1_000_000).to_i64(),
+    }
+    let fd = std.sys.Net.connect(addr, .Some(socket_timeout)) catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot connect to the station on 127.0.0.1:$port" },
+    }
+    provide { http.TlsNone } {
+        let stream = http.HttpStream.open_fd(move fd, req, http.StreamConfig {
+            allow_http: true,
+            allow_private_ips: true,
+            max_body_bytes: .Some(BODY_LIMIT),
+        }) catch { e => fail client_error(e) }
+        defer http.HttpStream.close(move stream)
+        let fields = stream.headers()
+        let received: Vec<Header> = []
+        for field in fields.entries() {
+            let value = std.bytes.to_str(field.value) ?? ""
+            received.push(Header { name: field.name.clone(), value })
+        }
+        let text = stream.read_all_text() catch { e => fail client_error(e) }
+        Response { status: stream.status(), headers: move received, body: move text }
+    }
+}
+
+/// Host and Origin are checked on the parsed header before buffering a body.
+pub fn loopback_allowed(headers: Vec<Header>, port: u16) -> bool {
+    let host_count: u64 = 0
+    for header in headers {
+        let key = std.text.ascii_lower_str(header.name)
+        if key == "origin" { return false }
+        if key == "host" {
+            host_count += 1
+            let host = std.text.ascii_lower_str(header.value)
+            if host != "127.0.0.1:$port" && host != "localhost:$port" {
+                return false
+            }
+        }
+    }
+    host_count == 1
+}
+
+priv fn parse_headers(raw: str) -> Vec<Header> {
+    let headers: Vec<Header> = []
+    for line in raw.split("\r\n") {
+        if !line.is_empty() {
+            let pos = line.find(":") ?? line.len()
+            if pos < line.len() {
+                headers.push(Header {
+                    name: line[0..pos].clone(),
+                    value: line[pos + 1..line.len()].trim(),
+                })
+            }
+        }
+    }
+    headers
+}
+
+priv fn request_headers(head: http.RequestHead, rx: [u8]) -> Vec<Header> fails { std.Malformed } {
+    let first = head.headers.off.to_u64()
+    let last = first + head.headers.len.to_u64()
+    parse_headers(std.bytes.to_str(rx[first..last])?)
+}
+
+priv fn write(mut tx: std.bytes.Bytes, answer: Response, date: [u8], close: bool, head_only: bool) {
+    let content_type = answer.header("content-type") ?? "text/plain; charset=utf-8"
+    let out = http.Response.text(answer.status, answer.body.clone()).with_content_type(content_type)
+    for header in answer.headers {
+        if std.text.ascii_lower_str(header.name) != "content-type" {
+            out = http.Response.with_added_header(move out, header.name, header.value)
+        }
+    }
+    http.write_response(mut tx, move out, date, close, if head_only { .HeadOnly } else { .Full })
+}
+
+pub struct Server<A> {
+    pub app: A,
+    priv port: u16,
+    priv now: Time,
+    priv detached: Vec<i32> = [],
+    /// Ask every client to close its connection after the answer.
+    pub closing: bool = false,
+}
+
+impl<A: App> http.StreamHandler for Server<A> {
+    fn check_head(mut s: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        let headers = request_headers(head, rx) ?? []
+        if !loopback_allowed(headers, s.port) {
+            write(mut tx, Response { status: 403, body: "local native clients only" }, date, true, head.method is .Head)
+            return false
+        }
+        true
+    }
+
+    fn handle(mut s: Self, id: http.ConnId, req: http.WireRequest, rx: [u8], date: [u8], last_one: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        let close = last_one || s.closing
+        let first = req.body.off.to_u64()
+        let last = first + req.body.len.to_u64()
+        let body = std.bytes.to_str(rx[first..last]) catch {
+            std.Malformed { .. } => {
+                write(mut tx, Response { status: 400, body: "request content must be UTF-8" }, date, close, req.head.method is .Head)
+                return .Respond
+            },
+        }
+        let r = Request {
+            method: http.method_name(req.head.method),
+            target: http.target(rx, req.head),
+            headers: request_headers(req.head, rx) ?? [],
+            body,
+        }
+        match App.dispatch(mut s.app, id, r, s.now) {
+            .Reply(answer) => {
+                write(mut tx, answer, date, close, req.head.method is .Head)
+                .Respond
+            },
+            .Stream => .StartSse { config: http.SseConfig { max_queue_bytes: REPLY_LIMIT, heartbeat_ms: 15_000, write_timeout_ms: 5000 } },
+        }
+    }
+
+    fn on_stream_close(mut s: Self, id: http.ConnId, reason: http.StreamCloseReason) {
+        App.disconnected(mut s.app, id, s.now)
+    }
+
+    fn on_upgrade_detach(mut s: Self, move detached: http.DetachedConn) {
+        let (_, fd, _) = http.DetachedConn.into_raw(move detached)
+        s.detached.push(fd)
+    }
+}
+
+pub fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    http.listen(port)?
+}
+
+/// The resident reactor and application. The caller keeps the listener open
+/// until close and may run independent foreground work between turns.
+pub struct Host<A> {
+    priv reactor: http.Reactor,
+    priv socket: http.SocketTransport,
+    priv clock: http.DateCache,
+    priv now: http.Now,
+    pub server: Server<A>,
+    priv pending_close: Vec<http.ConnId>,
+    // Sockets that are no connection of this host.
+    priv other_sockets: u64,
+}
+
+/// The reactor does not tell how many connections it has open.
+priv fn open_sockets() -> u64 needs { std.sys.Net } {
+    let count: u64 = 0
+    for raw in 3..1024 {
+        let fd = std.os.from_raw(raw.to_i32())
+        if (try std.sys.Net.local_port(fd)).is_ok() { count += 1 }
+        let _ = std.os.into_raw(move fd)
+    }
+    count
+}
+
+pub fn Host.open<A: App>(listener: std.os.Fd, move app: A) -> Host<A>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let fd = listener.borrow().raw_fd()
+    let socket = http.SocketTransport { listener: fd }
+    let reactor = http.Reactor.open(http.Config {
+        max_body: BODY_LIMIT,
+        idle_ms: 5000,
+        read_progress_ms: 3000,
+        write_ms: 5000,
+        linger_ms: 1000,
+        linger_max_bytes: 16 * 1024,
+    }, fd, MAX_CONNECTIONS)?
+    let clock = http.DateCache.new()
+    let now = clock.now()
+    let server = Server {
+        app: move app,
+        port,
+        now: Time { wall_seconds: 0.0, monotonic_ms: now.ms },
+    }
+    Host { reactor: move reactor, socket, clock: move clock, now, server: move server, pending_close: [], other_sockets: open_sockets() }
+}
+
+pub fn Host.application<A>(host: Host<A>) -> view A from { host } {
+    host.server.app
+}
+
+/// Whether no client is connected. A new one waits in the listener. `others`
+/// are sockets that the caller has opened since.
+pub fn Host.is_idle<A>(host: Host<A>, others: u64) -> bool needs { std.sys.Net } { open_sockets() <= host.other_sockets + others }
+
+/// Serve what is waiting, or wait for at most `wait_ms`.
+pub fn Host.turn<A: App>(mut host: Host<A>, wait_ms: u64 = 100) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    host.reactor.wait_capped(host.now.ms, wait_ms)?
+    host.now = host.clock.now()
+    host.server.now = Time {
+        wall_seconds: std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0,
+        monotonic_ms: host.now.ms,
+    }
+    host.reactor.dispatch_stream_sockets(host.socket, mut host.server, host.now)?
+    for detached in host.server.detached {
+        let fd = std.os.from_raw(detached)
+        std.sys.Net.close_quiet(move fd)
+    }
+    host.server.detached.clear()
+    for delivery in App.tick(mut host.server.app, host.server.now) {
+        if delivery.data.is_empty() {
+            if delivery.close { let _ = host.reactor.close_stream_sockets(host.socket, delivery.connection) }
+            continue
+        }
+        let status = host.reactor.push_sse_sockets(host.socket, delivery.connection, "message", "", delivery.data, host.now.ms)
+        if delivery.close {
+            match status {
+                .Sent => { let _ = host.reactor.close_stream_sockets(host.socket, delivery.connection) },
+                .Queued => host.pending_close.push(delivery.connection),
+                _ => (),
+            }
+        }
+    }
+    let still_pending: Vec<http.ConnId> = []
+    for id in host.pending_close {
+        if host.reactor.stream_queued(id) is .Some(queued) {
+            if queued == 0 {
+                let _ = host.reactor.close_stream_sockets(host.socket, id)
+            } else {
+                still_pending.push(id)
+            }
+        }
+    }
+    host.pending_close = move still_pending
+}
+
+pub fn Host.close<A>(mut host: Host<A>) needs { std.sys.Net, std.sys.Poll } {
+    host.reactor.close_sockets(host.socket)
+}

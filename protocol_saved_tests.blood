@@ -1,0 +1,51 @@
+namespace bus_station.protocol
+
+test "a saved app is the same after its restore and keeps its sessions" {
+    provide { std.sys.Host } {
+        let app = StationApp.new(bus_station.AGENT_PROTOCOL, "station", "session")
+        assert open_session(mut app, 5) == 200 && open_session(mut app, 6) == 200
+        assert post_session(mut app, 7, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", .Some("session-1")) is .Reply(_)
+        app.enable_integration()
+        app.refine_titles()
+        app.agent_models.insert("Alpha", bus_station.model_config.Model { provider: .Codex, id: "gpt" })
+        app.handoffs.insert("task", "[]")
+        app.prompted.insert("Alpha", .{ agent: "Alpha", instructions: "policy", turns: [.{ at: 1.0, task: "task", text: "do it", instructed: true }] })
+        let token = app.open_approval_turn("Alpha", .Some("task"))?
+        let text = std.json.encode(app.save())
+        let next = std.json.decode<SavedApp>(text)?.restore()?
+        assert std.json.encode(next.save()) == text
+        assert next.approvals.is_open(token)
+        // Only the session that was ready goes on without its handshake.
+        assert post_session(mut next, 8, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", .Some("session-1")) is .Reply(reply) && reply.body.contains("wait_messages")
+        assert open_session(mut next, 9) == 200 && next.sessions.contains("session-3")
+    }
+}
+
+test "a saved supervisor keeps what it learned about the hook of Codex" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        assert supervisor.is_settled()
+        supervisor.hook_settled = true
+        supervisor.approvals_notice = "Codex approvals unavailable"
+        supervisor.config.hook = ["-c", "hooks"]
+        supervisor.agents.push(AgentRun { config: supervisor.config.clone(), stopped: true, active: .None })
+        let text = std.json.encode(supervisor.save())
+        let next = std.json.decode<SavedCoordinator>(text)?.restore()
+        defer { Coordinator.close(move next) }
+        assert next.hook_settled && next.approvals_notice == supervisor.approvals_notice && next.config.hook == supervisor.config.hook
+        next.agents[0].config.instructions = supervisor.config.instructions.clone()
+        assert std.json.encode(next.save()) == text
+    }
+}
+
+test "an open lookup of the Codex hook delays a new version" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        close_hook(std.mem.replace(mut supervisor.hook, bus_station.codex_hook.Lookup.start("/bin/cat", "/", 1, 0)))
+        assert !supervisor.is_settled()
+    }
+}

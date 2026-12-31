@@ -1,0 +1,630 @@
+namespace bus_station.store
+
+priv const MAX_REROUTES: u64 = 2
+
+@derive(Copy, Eq, std.Json)
+priv enum RouteStatus {
+    Assigned
+    Started
+    Returning
+    Returned
+    Blocked
+    Done
+}
+
+@derive(std.Json)
+priv struct Route {
+    task_id: str
+    dispatcher: str
+    original_seq: u64
+    owner: Option<str>
+    assignment_seq: u64
+    status: RouteStatus
+    attempts: u64
+    last_return_seq: Option<u64>
+}
+
+@derive(std.Json)
+priv struct Decline {
+    task_id: str
+    owner: str
+    assignment_seq: u64
+    reason: str
+    event_seq: Option<u64>
+}
+
+@derive(std.Json)
+pub struct Claim {
+    pub task_id: str
+    pub status: str
+}
+
+@derive(std.Json)
+pub struct ReturnReceipt {
+    pub task_id: str
+    pub returned: bool
+    pub event_seq: Option<u64>
+    @std.Json(omit_empty: true)
+    pub duplicate: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub finish_turn: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct ReturnedTask {
+    pub original: Message
+    pub rejected: Vec<str>
+    pub reason: str
+    pub attempts: u64
+    pub event_seq: u64
+}
+
+priv fn check_role(s: Station, id: str, role: str, message: str) fails { Error } {
+    if !registered(s, id, role) {
+        fail Error { message: message.clone() }
+    }
+}
+
+priv fn message_at(s: Station, seq: u64) -> Message fails { Error } {
+    if seq == 0 || seq > s.history.len() {
+        fail Error { message: "unknown message sequence" }
+    }
+    s.history[seq - 1].clone()
+}
+
+pub fn root_original(s: Station, dispatcher: str, task: str) -> Option<Message> {
+    if !registered(s, "You", "operator") {
+        return .None
+    }
+    let target = pair("You", dispatcher)
+    for row in s.history {
+        if row.sender == "You" && row.channel == target && row.task_id == .Some(task.clone()) {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+priv fn active(route: Route) -> bool {
+    route.status == .Assigned || route.status == .Started
+}
+
+priv fn decline_key(id: str, task: str) -> str {
+    "$id:$task"
+}
+
+priv fn route_owned_by(route: Route, id: str) -> bool {
+    route.owner == .Some(id.clone())
+}
+
+priv fn check_open_turn(s: Station, id: str) fails { Error } {
+    for decline in s.declines.values_view() {
+        if decline.owner == id && decline.event_seq.is_none() {
+            fail Error { message: "returned assignment: finish your turn before starting more work" }
+        }
+    }
+}
+
+priv fn work_to_start(s: Station, id: str) -> Option<Route> fails { Error } {
+    check_open_turn(s, id)?
+    let assigned: Option<Route> = .None
+    let count: u64 = 0
+    for route in s.routes.values_view() {
+        if route_owned_by(route, id) {
+            if route.status == .Started {
+                return .None
+            }
+            if route.status == .Assigned {
+                assigned = .Some(route.clone())
+                count += 1
+            }
+        }
+    }
+    if count > 1 {
+        fail Error { message: "multiple queued root assignments: claim_task with the exact task_id and assignment seq before working" }
+    }
+    assigned
+}
+
+priv fn start_work(mut s: Station, start: Option<Route>) {
+    if start is .Some(route) {
+        let route = route.clone()
+
+        route.status = .Started
+        s.routes.insert(route.task_id.clone(), move route)
+    }
+}
+
+priv fn check_root_send(s: Station, id: str, peer: Option<str>, task_id: Option<str>, body: str)
+    fails { Error } {
+    let .Some(task) = task_id else { return }
+    if !registered(s, id, "dispatcher") || root_original(s, id, task).is_none() {
+        return
+    }
+    let .Some(person) = peer else {
+        fail Error { message: "operator-root task assignments must be private and ledger-validated" }
+    }
+    if person == "You" {
+        return
+    }
+    if starts_marked(body, "ANSWER |") {
+        let target = pair(id, person)
+        for row in s.history {
+            if row.channel == target && row.sender == person && row.task_id == task_id &&
+                is_question(row.body) {
+                return
+            }
+        }
+    }
+    let .Some(route) = s.routes.lookup(task) else {
+        fail Error { message: "use forward_message for root task assignment" }
+    }
+    if route.dispatcher != id || !route_owned_by(route, person) ||
+        !(active(route) || route.status == .Done) {
+        fail Error { message: "operator-root task must go to its assigned manager or orchestrator" }
+    }
+}
+
+priv fn plan_completion(s: Station, id: str, to: Option<str>, task_id: Option<str>, body: str)
+    -> Option<Route> fails { Error } {
+    let .Some(task) = task_id else { return .None }
+    let .Some(dispatcher) = to else { return .None }
+    if !starts_marked(body, "DONE |") {
+        return .None
+    }
+    let .Some(route) = s.routes.lookup(task) else { return .None }
+    if route.dispatcher != dispatcher || !route_owned_by(route, id) || !active(route) {
+        return .None
+    }
+    if review_blocks(s, task) {
+        fail Error { message: "task is waiting for operator review; send DONE only after approval" }
+    }
+    if managed_manager(s, id) {
+        let _ = require_manager_spec(s, id, task, .None)?
+    }
+    route.status = .Done
+    .Some(move route)
+}
+
+/// The files that a managed agent reserved last, if this message would close
+/// its root task without saying that changes stay uncommitted.
+pub fn files_before_completion(s: Station, id: str, to: str, task_id: Option<str>, body: str) -> Vec<str> {
+    if !is_managed(s, id) || std.text.lower(body).contains("uncommitted:") { return [] }
+    let closing = plan_completion(s, id, .Some(to.clone()), task_id, body) catch { Error { .. } => return [] }
+    if closing.is_none() { return [] }
+    let files: Vec<str> = []
+    for lease in s.bays.values_view() {
+        if lease.owner == id { files.push(lease.path.clone()) }
+    }
+    files
+}
+
+pub fn assign_root(mut s: Station, dispatcher: str, task: str, target: str,
+    required_event: Option<u64>, now: f64) -> Message fails { Error } {
+    validate_task_id(.Some(task.clone()))?
+    check_role(s, dispatcher, "dispatcher", "only Dispatcher assigns root tasks")?
+    if !registered(s, target, "orchestrator") && !registered(s, target, "manager") {
+        fail Error { message: "root assignment requires orchestrator or manager" }
+    }
+    let .Some(original) = root_original(s, dispatcher, task) else {
+        fail Error { message: "no original operator request for task" }
+    }
+    if is_attached_source(s, original.seq) {
+        fail Error { message: "message is already attached to an existing task" }
+    }
+    if already_delivered(s, dispatcher, original.seq) {
+        fail Error { message: "message was already delivered as an operator reply or Global Chat post" }
+    }
+    let route = s.routes.lookup(task) ?? Route {
+        task_id: task.clone(), dispatcher: dispatcher.clone(), original_seq: original.seq,
+        owner: .None, assignment_seq: 0, status: .Assigned, attempts: 0, last_return_seq: .None,
+    }
+    if route.dispatcher != dispatcher {
+        fail Error { message: "task belongs to another dispatcher" }
+    }
+    if !s.routes.contains(task) {
+        if required_event.is_some() {
+            fail Error { message: "no returned task" }
+        }
+    } else {
+        if (active(route) || route.status == .Done) && route_owned_by(route, target) &&
+            required_event == route.last_return_seq {
+            return message_at(s, route.assignment_seq)?
+        }
+        if route.status != .Returned || route.attempts >= MAX_REROUTES {
+            fail Error { message: "task already assigned, not returned, or retry limit reached" }
+        }
+        if required_event.is_some() && required_event != route.last_return_seq {
+            fail Error { message: "stale REROUTE event" }
+        }
+        if s.declines.contains(decline_key(target, task)) {
+            fail Error { message: "recipient already declined this task" }
+        }
+        route.attempts += 1
+    }
+    if !presence(agent(s, target)?, target, now).online {
+        fail Error { message: "recipient not online" }
+    }
+    let assignment = plan_post(s, dispatcher, pair(dispatcher, target),
+        "task-${original.seq}-${route.attempts}", original.body, .Some(task.clone()), now)?
+    route.owner = .Some(target.clone())
+    route.assignment_seq = assignment.seq
+    route.status = .Assigned
+    let updates: Vec<Message> = [assignment.clone()]
+    if route.attempts > 0 {
+        for seq in followup_seqs(s, task) {
+            updates.push(plan_followup_delivery(s, route, message_at(s, seq)?, now, new_posts(s, updates))?)
+        }
+        let last_seq = route.last_return_seq ?? 0
+        let last = message_at(s, last_seq)?
+        let text = "REROUTE | ${last.sender} → $target | retry ${route.attempts}/$MAX_REROUTES"
+        updates.push(plan_post(s, dispatcher, pair(dispatcher, "You"),
+            "reroute-notice-${original.seq}-${route.attempts}", text, .Some(task.clone()), now, new_posts(s, updates))?)
+    }
+    for msg in updates {
+        commit_post(mut s, msg)
+    }
+    if route.attempts == 0 {
+        record_operator_refs(mut s, task, original)
+    }
+    s.routes.insert(task.clone(), move route)
+    assignment
+}
+
+@derive(std.Json)
+pub struct RootDelivery {
+    pub kind: str
+    pub task_id: str
+    pub assignment_seq: u64
+    pub claim_required: bool
+}
+
+/// Identify an assignment or update from the current ledger, never from the
+/// wording of the original user message or a model-created marker.
+pub fn managed_root_delivery(s: Station, id: str, seq: u64) -> Option<RootDelivery> fails { Error } {
+    let msg = message_at(s, seq)?
+    let .Some(task) = msg.task_id else { return .None }
+    let .Some(route) = s.routes.lookup(task) else { return .None }
+    if !owns_root_task_context(s, id, task) || msg.sender != route.dispatcher ||
+        msg.channel != pair(route.dispatcher, id) {
+        return .None
+    }
+    let kind = "root_assignment"
+    if seq != route.assignment_seq {
+        let attached = false
+        for source in followup_seqs(s, task) {
+            if msg.request_id == "followup-$source-${route.assignment_seq}" { attached = true }
+        }
+        if !attached { return .None }
+        kind = "task_update"
+    }
+    .Some(RootDelivery { kind, task_id: task.clone(), assignment_seq: route.assignment_seq,
+        claim_required: route.status == .Assigned })
+}
+
+pub fn owns_root_task_context(s: Station, id: str, task: str) -> bool {
+    let .Some(route) = s.routes.lookup(task) else { return false }
+    route_owned_by(route, id) && (active(route) || route.status == .Done)
+}
+
+/// Whether the agent's turn ended with its root task open and nobody else, as
+/// far as the station knows, has to act first.
+pub fn stopped_short(s: Station, id: str, task: str) -> bool {
+    let .Some(route) = s.routes.lookup(task) else { return false }
+    let blocked = if s.responsibilities.lookup(id) is .Some(row) { row.status == "blocked" } else { false }
+    route_owned_by(route, id) && active(route) && !blocked && !awaits_decision(s, id) && !waits_for_answer(s, id) &&
+        !has_busy_descendant(s, id, Set.new())
+}
+
+/// Host-only: close a root task for an explicit completion by its current
+/// owner. False means that a review or a missing manager spec still blocks it.
+pub fn complete_root(mut s: Station, dispatcher: str, task: str, sender: str) -> bool {
+    if review_blocks(s, task) {
+        return false
+    }
+    let .Some(route) = s.routes.lookup(task) else { return true }
+    if route.dispatcher != dispatcher || !route_owned_by(route, sender) || !active(route) {
+        return true
+    }
+    if managed_manager(s, sender) && !(try require_manager_spec(s, sender, task, .None)).is_ok() {
+        return false
+    }
+    route.status = .Done
+    s.routes.insert(task.clone(), move route)
+    retire_pending_reviews(mut s, task)
+    true
+}
+
+/// Close a root task for DONE of its current owner, or accept a report about a
+/// task without a route. False when the report must not reach the operator.
+pub fn close_root(mut s: Station, dispatcher: str, task: str, sender: str) -> bool {
+    root_completion_allowed(s, dispatcher, task, sender) && complete_root(mut s, dispatcher, task, sender)
+}
+
+pub fn claim_task(mut s: Station, id: str, task: str, assignment_seq: u64) -> Claim fails { Error } {
+    let .Some(route) = s.routes.lookup(task) else {
+        fail Error { message: "not your current root assignment" }
+    }
+    if !active(route) || !route_owned_by(route, id) || route.assignment_seq != assignment_seq {
+        fail Error { message: "not your current root assignment" }
+    }
+    route.status = .Started
+    s.routes.insert(task.clone(), move route)
+    Claim { task_id: task.clone(), status: "started" }
+}
+
+priv fn plan_return_event(s: Station, route: Route, decline: Decline, now: f64, offset: u64 = 0)
+    -> Message fails { Error } {
+    let body = "REROUTE | ${decline.owner} | ${decline.reason} | retry ${route.attempts}/$MAX_REROUTES"
+    plan_post(s, decline.owner, pair(decline.owner, route.dispatcher), "reroute-${decline.assignment_seq}",
+        body, .Some(route.task_id.clone()), now, offset)?
+}
+
+pub fn return_task(mut s: Station, id: str, task: str, assignment_seq: u64, reason: str, now: f64)
+    -> ReturnReceipt fails { Error } {
+    validate_task_id(.Some(task.clone()))?
+    if reason.trim().is_empty() || reason.len() > 512 || has_control(reason) {
+        fail Error { message: "reason must be one line, 1–512 bytes" }
+    }
+    let key = decline_key(id, task)
+    if s.declines.lookup(key) is .Some(old) {
+        if old.assignment_seq != assignment_seq || old.reason != reason {
+            fail Error { message: "conflicting return retry" }
+        }
+        return ReturnReceipt {
+            task_id: task.clone(), returned: true, event_seq: old.event_seq, duplicate: .Some(true),
+        }
+    }
+    let .Some(route) = s.routes.lookup(task) else {
+        fail Error { message: "not your unstarted current root assignment" }
+    }
+    if route.status != .Assigned || !route_owned_by(route, id) || route.assignment_seq != assignment_seq {
+        fail Error { message: "not your unstarted current root assignment" }
+    }
+    for lease in s.bays.values_view() {
+        if lease.owner == id && live(lease, now) {
+            fail Error { message: "release your active leases; started work requires explicit handoff" }
+        }
+    }
+    let managed = is_managed(s, id)
+    let decline = Decline {
+        task_id: task.clone(), owner: id.clone(), assignment_seq, reason: reason.clone(), event_seq: .None,
+    }
+    route.owner = .None
+    if managed {
+        route.status = .Returning
+    } else {
+        let event = plan_return_event(s, route, decline, now)?
+        decline.event_seq = .Some(event.seq)
+        route.last_return_seq = .Some(event.seq)
+        route.status = .Returned
+        commit_post(mut s, event)
+    }
+    let event_seq = decline.event_seq
+    s.routes.insert(task.clone(), move route)
+    s.declines.insert(move key, move decline)
+    ReturnReceipt { task_id: task.clone(), returned: true, event_seq, finish_turn: .Some(managed) }
+}
+
+priv struct StagedReturn {
+    route: Route
+    decline: Decline
+    event: Message
+}
+
+/// Called by the managed host after a verified clean end of turn.
+pub fn finish_task_returns(mut s: Station, id: str, now: f64) fails { Error } {
+    let staged: Vec<StagedReturn> = []
+    let offset: u64 = 0
+    for decline in s.declines.values_view() {
+        if decline.owner != id || decline.event_seq.is_some() {
+            continue
+        }
+        if s.routes.lookup(decline.task_id) is .Some(route) && route.status == .Returning {
+            let event = plan_return_event(s, route, decline, now, offset)?
+            if event.seq > s.history.len() {
+                offset += 1
+            }
+            staged.push(StagedReturn { route: move route, decline: decline.clone(), event: move event })
+        }
+    }
+    for entry in staged {
+        let route = entry.route.clone()
+        let decline = entry.decline.clone()
+        route.last_return_seq = .Some(entry.event.seq)
+        route.status = .Returned
+        decline.event_seq = route.last_return_seq
+        commit_post(mut s, entry.event)
+        s.declines.insert(decline_key(id, decline.task_id), move decline)
+        s.routes.insert(route.task_id.clone(), move route)
+    }
+}
+
+pub fn returned_task(s: Station, dispatcher: str, event_seq: u64) -> Option<ReturnedTask> fails { Error } {
+    check_role(s, dispatcher, "dispatcher", "dispatcher only")?
+    for route in s.routes.values_view() {
+        if route.dispatcher != dispatcher || route.status != .Returned || route.last_return_seq != .Some(event_seq) {
+            continue
+        }
+        let declined: Vec<Decline> = []
+        for decline in s.declines.values_view() {
+            if decline.task_id == route.task_id {
+                declined.push(decline.clone())
+            }
+        }
+        declined.sort_by_key { dc => dc.assignment_seq }
+        let rejected: Vec<str> = []
+        let reason = ""
+        for decline in declined {
+            rejected.push(decline.owner.clone())
+            if decline.event_seq == .Some(event_seq) {
+                reason = decline.reason.clone()
+            }
+        }
+        return .Some(ReturnedTask { original: message_at(s, route.original_seq)?, rejected: move rejected,
+            reason: move reason, attempts: route.attempts, event_seq })
+    }
+    .None
+}
+
+/// Forward one stored message: assign an operator request or a returned task,
+/// deliver an operator reply, or relay what an agent asked or answered.
+pub fn forward_private(mut s: Station, dispatcher: str, seq: u64, target: str,
+    related_task: Option<str>, now: f64) -> Message fails { Error } {
+    check_role(s, dispatcher, "dispatcher", "only Dispatcher forwards original requests")?
+    for decline in s.declines.values_view() {
+        if decline.event_seq == .Some(seq) {
+            let task = decline.task_id.clone()
+            if related_task.is_some() && related_task != .Some(task.clone()) {
+                fail Error { message: "cannot change task ID during REROUTE" }
+            }
+            return assign_root(mut s, dispatcher, task, target, .Some(seq), now)?
+        }
+    }
+    let original = message_at(s, seq)?
+    if original.sender != "You" {
+        return forward_from_agent(mut s, dispatcher, original, target, related_task, now)?
+    }
+    if original.channel != pair("You", dispatcher) {
+        fail Error { message: "message is not an original operator request to this Dispatcher" }
+    }
+    if related_task is .Some(related) && related_task != original.task_id {
+        return forward_operator_reply(mut s, dispatcher, original, target, related, now)?
+    }
+    if is_attached_source(s, original.seq) || already_broadcast(s, dispatcher, original.seq) {
+        fail Error { message: "this operator message already belongs to a task update, question answer or Global Chat post" }
+    }
+    let .Some(task) = original.task_id else {
+        return forward_original(mut s, dispatcher, original, target, .None, now)?
+    }
+    let .Some(first) = root_original(s, dispatcher, task) else {
+        fail Error { message: "no original operator request for task" }
+    }
+    if first.seq != seq {
+        fail Error { message: "this message is not the original request for its root task" }
+    }
+    assign_root(mut s, dispatcher, task, target, .None, now)?
+}
+
+priv struct StagedBlock {
+    route: Route
+    notice: Message
+}
+
+priv fn plan_block(s: Station, route: Route, request: str, text: str, now: f64,
+    offset: u64) -> StagedBlock fails { Error } {
+    let next = route.clone()
+    next.status = .Blocked
+    let notice = plan_post(s, route.dispatcher, pair("You", route.dispatcher), request, text,
+        .Some(route.task_id.clone()), now, offset)?
+    StagedBlock { route: move next, notice: move notice }
+}
+
+priv fn commit_blocks(mut s: Station, staged: Vec<StagedBlock>) {
+    for item in staged {
+        commit_post(mut s, item.notice)
+        s.routes.insert(item.route.task_id.clone(), item.route.clone())
+    }
+}
+
+/// A failed or unconfirmed end of turn cannot expose a pending return to
+/// another owner. Only a clean exit can call finish_task_returns.
+pub fn block_pending_returns(mut s: Station, id: str, now: f64) fails { Error } {
+    let staged: Vec<StagedBlock> = []
+    let offset: u64 = 0
+    for decline in s.declines.values_view() {
+        if decline.owner != id || decline.event_seq.is_some() {
+            continue
+        }
+        if s.routes.lookup(decline.task_id) is .Some(route) && route.status == .Returning {
+            let request = "reroute-abnormal-${decline.assignment_seq}"
+            let text = "REROUTE | Previous managed turn did not exit cleanly; task blocked, no automatic reassignment."
+            let block = plan_block(s, route, request, text, now, offset)?
+            if block.notice.seq > s.history.len() {
+                offset += 1
+            }
+            staged.push(move block)
+        }
+    }
+    commit_blocks(mut s, staged)
+}
+
+/// Preserve the last owner on a crash. A stopped turn is not consent to
+/// automatically repeat work from scratch.
+pub fn block_owned_root_tasks(mut s: Station, id: str, now: f64) fails { Error } {
+    let staged: Vec<StagedBlock> = []
+    let offset: u64 = 0
+    for route in s.routes.values_view() {
+        if !route_owned_by(route, id) || !active(route) {
+            continue
+        }
+        let request = "crash-blocked-${route.assignment_seq}"
+        let text = "BLOCKED | $id stopped unexpectedly. Task was not automatically reassigned; check any partial work."
+        let block = plan_block(s, route, request, text, now, offset)?
+        if block.notice.seq > s.history.len() {
+            offset += 1
+        }
+        staged.push(move block)
+    }
+    commit_blocks(mut s, staged)
+}
+
+pub fn block_returned(mut s: Station, dispatcher: str, event_seq: u64, reason: str, now: f64)
+    fails { Error } {
+    check_role(s, dispatcher, "dispatcher", "dispatcher only")?
+    let .Some(returned) = returned_task(s, dispatcher, event_seq)? else { return }
+    let .Some(task) = returned.original.task_id else { return }
+    let .Some(route) = s.routes.lookup(task) else { return }
+    let block = plan_block(s, route, "reroute-blocked-$event_seq", "REROUTE | $reason", now, 0)?
+    commit_blocks(mut s, [block])
+}
+
+/// Report a failed Dispatcher turn without losing the entire routing loop.
+/// If it had already assigned a task before failing, preserve that owner.
+pub fn report_dispatch_failure(mut s: Station, dispatcher: str, seq: u64, reason: str, now: f64)
+    fails { Error } {
+    check_role(s, dispatcher, "dispatcher", "dispatcher only")?
+    let msg = message_at(s, seq)?
+    let text = first_chars(reason, 300)
+    let note = "BLOCKED | Dispatcher could not process a message: $text"
+    let blocked: Option<Route> = .None
+    if msg.task_id is .Some(task) {
+        note = "BLOCKED | Dispatcher could not process this request: $text"
+        if s.routes.lookup(task) is .Some(route) {
+            if route.dispatcher == dispatcher && (active(route) || route.status == .Done) {
+                note = "Dispatcher encountered an error after routing. Current owner: ${route.owner ?? "unknown"}. $text"
+            } else if route.dispatcher == dispatcher && route.status == .Returned &&
+                route.last_return_seq == .Some(seq) {
+                blocked = .Some(route.clone())
+            }
+        } else if msg.sender == "You" && root_original(s, dispatcher, task) is .Some(original) {
+            blocked = .Some(Route {
+                task_id: task.clone(), dispatcher: dispatcher.clone(), original_seq: original.seq,
+                owner: .None, assignment_seq: 0, status: .Blocked, attempts: 0, last_return_seq: .None,
+            })
+        }
+    }
+    let notice = plan_post(s, dispatcher, pair("You", dispatcher), "dispatch-failure-$seq", note,
+        .Some(msg.task_id.clone() ?? "message-$seq"), now)?
+    commit_post(mut s, notice)
+    if blocked is .Some(route) {
+        let next = route.clone()
+        next.status = .Blocked
+        s.routes.insert(next.task_id.clone(), next.clone())
+    }
+}
+
+/// Resolve attachments using the stored delivery and its verified source.
+pub fn image_source(s: Station, agent: str, role: str, msg: Message) -> u64 {
+    if role != "manager" && role != "orchestrator" { return 0 }
+    if msg.sender != "DispatchDesk" || msg.channel != pair(msg.sender, agent) { return 0 }
+    let .Some(task) = msg.task_id else { return 0 }
+    let .Some(route) = s.routes.lookup(task) else { return 0 }
+    if route.owner != .Some(agent.clone()) || !active(route) { return 0 }
+    if msg.seq == route.assignment_seq { return route.original_seq }
+    let prefix = std.text.strip_prefix(msg.request_id, "followup-") ?? ""
+    let parts = prefix.split("-")
+    if parts.len() != 2 || parts[1] != "${route.assignment_seq}" { return 0 }
+    let seq = std.num.parse_u64(parts[0]) ?? 0
+    if s.followups.lookup(seq) == .Some(task.clone()) { seq } else { 0 }
+}

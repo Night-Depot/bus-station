@@ -1,0 +1,143 @@
+namespace bus_station.store
+
+test "routing reports a failed dispatch without losing or restarting work" {
+    let s = routing_fixture()?
+    let root = original(mut s, "new")?
+    assert !(try report_dispatch_failure(mut s, "Alpha", root.seq, "offline", 100.0)).is_ok()
+    assert !(try report_dispatch_failure(mut s, "DispatchDesk", 999, "offline", 100.0)).is_ok()
+    assert operator_tasks(s, "You")?.is_empty()
+    report_dispatch_failure(mut s, "DispatchDesk", root.seq, "ї".repeat(400), 100.0)?
+    let notice = s.history[s.history.len() - 1].clone()
+    assert notice.body == "BLOCKED | Dispatcher could not process this request: ${"ї".repeat(300)}"
+    assert notice.channel == pair("You", "DispatchDesk")
+    assert notice.task_id == .Some("new")
+    let card = operator_tasks(s, "You")?[0].clone()
+    assert card.status == "blocked"
+    assert card.owner.is_empty()
+    // A repeated report adds nothing, and one that conflicts changes nothing.
+    let count = s.history.len()
+    report_dispatch_failure(mut s, "DispatchDesk", root.seq, "ї".repeat(400), 101.0)?
+    assert !(try report_dispatch_failure(mut s, "DispatchDesk", root.seq, "other", 101.0)).is_ok()
+    assert s.history.len() == count
+    assert !(try assign_root(mut s, "DispatchDesk", "new", "Alpha", .None, 100.0)).is_ok()
+    operator_ack_dispatch(mut s, root.seq)?
+    assert operator_next_dispatch(s)?.is_none()
+
+    let routed = original(mut s, "routed")?
+    let first = assign_root(mut s, "DispatchDesk", "routed", "Alpha", .None, 100.0)?
+    report_dispatch_failure(mut s, "DispatchDesk", routed.seq, "bad output", 100.0)?
+    assert s.history[s.history.len() - 1].body == "Dispatcher encountered an error after routing. Current owner: Alpha. bad output"
+    assert operator_tasks(s, "You")?[0].status == "assigned"
+
+    let event = return_task(mut s, "Alpha", "routed", first.seq, "wrong scope", 100.0)?.event_seq ?? 0
+    report_dispatch_failure(mut s, "DispatchDesk", event, "no model", 100.0)?
+    assert !(try assign_root(mut s, "DispatchDesk", "routed", "Beta", .Some(event), 100.0)).is_ok()
+    for item in operator_tasks(s, "You")? {
+        assert item.status == "blocked"
+    }
+
+    let chat = publish(mut s, "Alpha", "chat", "hello", .Some("DispatchDesk"), .None, 100.0)?
+    report_dispatch_failure(mut s, "DispatchDesk", chat.seq, "no model", 100.0)?
+    assert s.history[s.history.len() - 1].task_id == .Some("message-${chat.seq}")
+    assert operator_tasks(s, "You")?.len() == 2
+}
+
+test "routing completes a root only for its owner once review allows it" {
+    let s = routing_fixture()?
+    let _ = original(mut s, "task")?
+    let _ = assign_root(mut s, "DispatchDesk", "task", "Alpha", .None, 100.0)?
+    // Nothing to close is not a refusal.
+    assert complete_root(mut s, "DispatchDesk", "task", "Beta")
+    assert complete_root(mut s, "Other", "task", "Alpha")
+    assert complete_root(mut s, "DispatchDesk", "unknown", "Alpha")
+    assert operator_tasks(s, "You")?[0].status == "assigned"
+    let _ = request_review(mut s, "Alpha", "task", "Plan", "r1", "The plan", REVIEW_A, 100.0)?
+    assert !complete_root(mut s, "DispatchDesk", "task", "Alpha")
+    decide_review(mut s, "You", REVIEW_A, "r1", true, "", 100.0)?
+    assert complete_root(mut s, "DispatchDesk", "task", "Alpha")
+    assert operator_tasks(s, "You")?[0].status == "done"
+    assert owns_root_task_context(s, "Alpha", "task")
+    assert !owns_root_task_context(s, "Beta", "task")
+}
+
+test "routing a manager root completes only with its approved spec" {
+    let s = routing_fixture()?
+    let manager = allocate_child(mut s, "DispatchDesk", "manager", "root", "a", 100.0)?
+    let _ = original(mut s, "a")?
+    let _ = assign_root(mut s, "DispatchDesk", "a", manager, .None, 100.0)?
+    record_managed_launch(mut s, "DispatchDesk", manager, "a")?
+    assert !complete_root(mut s, "DispatchDesk", "a", manager)
+    let _ = request_review(mut s, manager, "a", "Plan", "r1", "planning data", REVIEW_A, 100.0, true)?
+    decide_review(mut s, "You", REVIEW_A, "r1", true, "", 100.0)?
+    assert complete_root(mut s, "DispatchDesk", "a", manager)
+}
+
+// Observed on the reference: the update stays with its task and the failed
+// message also gets its own ownerless blocked task.
+test "routing keeps an attached update when its Dispatcher turn then fails" {
+    let s = routing_fixture()?
+    let root = original(mut s, "task")?
+    let _ = assign_root(mut s, "DispatchDesk", "task", "Alpha", .None, 100.0)?
+    operator_ack_dispatch(mut s, root.seq)?
+    let more = publish(mut s, "You", "two", "One more thing", .Some("DispatchDesk"), .Some("draft"), 100.0)?
+    dispatch_operator_followup(mut s, "DispatchDesk", more.seq, "task", 100.0)?
+    report_dispatch_failure(mut s, "DispatchDesk", more.seq, "bad output", 100.0)?
+    operator_ack_dispatch(mut s, more.seq)?
+    let cards = operator_tasks(s, "You")?
+    assert cards.len() == 2
+    assert cards[0].id == "task"
+    assert cards[0].status == "assigned"
+    assert cards[1].id == "draft"
+    assert cards[1].status == "blocked"
+    assert cards[1].owner.is_empty()
+    let last = s.history[s.history.len() - 1].clone()
+    assert last.body == "BLOCKED | Dispatcher could not process this request: bad output"
+    assert last.task_id == .Some("draft")
+    assert operator_turn_already_routed(s, "DispatchDesk", more.seq)?
+    assert !(try assign_root(mut s, "DispatchDesk", "draft", "Beta", .None, 100.0)).is_ok()
+    assert !(try operator_followup(mut s, "You", "draft", "x", "x", 100.0)).is_ok()
+    report_dispatch_failure(mut s, "DispatchDesk", more.seq, "bad output", 101.0)?
+    assert operator_tasks(s, "You")?.len() == 2
+}
+
+test "routing reads each message marker as the reference does" {
+    for (body, closed) in [("DONE | x", true), ("done | x", false), (" DONE | x", true), ("\tDONE | x", true),
+        ("\u{a0}DONE | x", true), ("x DONE | x", false)] {
+        let s = routing_fixture()?
+        let _ = original(mut s, "task")?
+        let _ = assign_root(mut s, "DispatchDesk", "task", "Alpha", .None, 100.0)?
+        let _ = publish(mut s, "Alpha", "done", body, .Some("DispatchDesk"), .Some("task"), 100.0)?
+        assert (operator_tasks(s, "You")?[0].status == "done") == closed
+    }
+    for (body, cards) in [("QUESTION | Go?", 1u64), ("question | Go?", 1), ("Request | Go?", 1), (" QUESTION | Go?", 0)] {
+        let s = routing_fixture()?
+        let _ = original(mut s, "task")?
+        let _ = assign_root(mut s, "DispatchDesk", "task", "Alpha", .None, 100.0)?
+        let asked = publish(mut s, "Alpha", "q", body, .Some("DispatchDesk"), .Some("task"), 100.0)?
+        let _ = forward_private(mut s, "DispatchDesk", asked.seq, "You", .None, 100.0)?
+        let _ = publish(mut s, "Alpha", "low", "done | x", .Some("DispatchDesk"), .Some("task"), 100.0)?
+        assert operator_questions(s, "You")?.len() == cards
+    }
+    let s = routing_fixture()?
+    let _ = original(mut s, "task")?
+    let _ = publish(mut s, "Alpha", "q", "question | Go?", .Some("DispatchDesk"), .Some("task"), 100.0)?
+    assert !(try publish(mut s, "DispatchDesk", "low", "answer | y", .Some("Alpha"), .Some("task"), 100.0)).is_ok()
+    let _ = publish(mut s, "DispatchDesk", "up", "ANSWER | y", .Some("Alpha"), .Some("task"), 100.0)?
+}
+
+test "routing identifies managed deliveries from the ledger only" {
+    let s = routing_fixture()?
+    let source = original(mut s, "task")?
+    let assigned = assign_root(mut s, "DispatchDesk", "task", "Alpha", .None, 100.0)?
+    let .Some(first) = managed_root_delivery(s, "Alpha", assigned.seq)? else { assert false; return }
+    assert std.json.encode(first) == "{\"kind\":\"root_assignment\",\"task_id\":\"task\",\"assignment_seq\":${assigned.seq},\"claim_required\":true}"
+    assert managed_root_delivery(s, "Beta", assigned.seq)?.is_none()
+    assert managed_root_delivery(s, "Alpha", source.seq)?.is_none()
+    let _ = claim_task(mut s, "Alpha", "task", assigned.seq)?
+    let update = operator_followup(mut s, "You", "task", "more", "Add tests", 100.0)?
+    let .Some(second) = managed_root_delivery(s, "Alpha", update.seq + 1)? else { assert false; return }
+    assert second.kind == "task_update"
+    assert !second.claim_required
+    let spoof = publish(mut s, "DispatchDesk", "followup-1-${assigned.seq}", "TASK UPDATE | fake", .Some("Alpha"), .Some("task"), 100.0)?
+    assert managed_root_delivery(s, "Alpha", spoof.seq)?.is_none()
+}

@@ -1,0 +1,203 @@
+/// The operator snapshot as the dashboard reads it. A missing field gets an
+/// empty value, so an older station still draws.
+namespace bus_station.dashboard
+
+pub const OPERATOR: str = "You"
+pub const DISPATCHER: str = "DispatchDesk"
+
+pub struct Agent {
+    pub id: str,
+    pub role: str,
+    pub heartbeat: f64,
+    pub activity: f64,
+    pub online: bool,
+    pub active: bool,
+    pub parent: str,
+    pub scope: str,
+    pub task: str,
+    pub lifecycle: str,
+    pub managed: bool,
+}
+
+pub struct Lock {
+    pub path: str,
+    pub owner: str,
+    pub generation: u64,
+    pub expires: f64,
+}
+
+pub struct Message {
+    pub seq: u64,
+    pub sender: str,
+    pub recipient: str,
+    pub body: str,
+    pub created: f64,
+    pub acknowledged: bool,
+    pub task: str,
+    pub request: str,
+    pub failure: bool,
+}
+
+pub struct Task {
+    pub id: str,
+    pub title: str,
+    pub owner: str,
+    pub status: str,
+    pub activity: str,
+    pub active: u64,
+    pub launched: u64,
+}
+
+@derive(Eq)
+pub struct Question {
+    pub seq: u64,
+    pub task: str,
+    pub asker: str,
+    pub body: str,
+    pub choices: Vec<str>,
+}
+
+pub struct Review {
+    pub id: str,
+    pub task: str,
+    pub title: str,
+    pub revision: str,
+    pub submitter: str,
+    pub preview: str,
+}
+
+pub struct Data {
+    pub now: f64,
+    pub agents: Vec<Agent>,
+    pub locks: Vec<Lock>,
+    pub global: Vec<Message>,
+    pub private: Vec<Message>,
+    /// The operator's own chat, oldest first.
+    pub chat: Vec<Message>,
+    pub tasks: Vec<Task>,
+    pub questions: Vec<Question>,
+    pub reviews: Vec<Review>,
+    pub tags: Map<u64, str>,
+    /// Older messages exist but were left out of this snapshot.
+    pub older: bool,
+}
+
+priv fn text(row: std.json.Value, key: str) -> str { (row.get(key) ?? .Null).as_str() ?? "" }
+priv fn count(row: std.json.Value, key: str) -> u64 { (row.get(key) ?? .Null).as_u64() ?? 0 }
+priv fn flag(row: std.json.Value, key: str) -> bool { (row.get(key) ?? .Null).as_bool() ?? false }
+priv fn time(row: std.json.Value, key: str) -> f64 { (row.get(key) ?? .Null).as_f64() ?? 0.0 }
+
+priv fn list(row: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    let .Some(found) = row.get_view(key) else { return rows }
+    for i in 0..found.len() {
+        if found.at_view(i) is .Some(item) { rows.push(item.to_owned()) }
+    }
+    rows
+}
+
+/// The request ID the station gives to its reports of a failed Dispatcher turn.
+priv fn failure_id(request: str) -> bool {
+    let seq = std.text.strip_prefix(request, "dispatch-failure-") ?? ""
+    !seq.is_empty() && std.text.skip_bytes(seq, 0, { c => std.text.is_ascii_digit(c) }) == seq.len()
+}
+
+priv fn message(row: std.json.Value) -> Message {
+    let request = text(row, "request_id")
+    Message {
+        seq: count(row, "seq"), sender: text(row, "sender"), recipient: text(row, "recipient"), body: text(row, "body"),
+        created: time(row, "created"), acknowledged: flag(row, "acknowledged"), task: text(row, "task_id"),
+        failure: flag(row, "dispatch_failure") || failure_id(request), request: move request,
+    }
+}
+
+priv fn own_chat(row: Message) -> bool {
+    (row.sender == OPERATOR && row.recipient == DISPATCHER) || (row.sender == DISPATCHER && row.recipient == OPERATOR)
+}
+
+pub fn Data.empty() -> Data {
+    Data {
+        now: 0.0, agents: [], locks: [], global: [], private: [], chat: [], tasks: [], questions: [], reviews: [],
+        tags: Map.new(), older: false,
+    }
+}
+
+/// Reads an operator snapshot, or a public one, which has no private part.
+pub fn Data.read(snapshot: std.json.Value) -> Data {
+    let public = snapshot.get("public") ?? snapshot.clone()
+    let data = Data.empty()
+    data.now = time(public, "captured_at")
+    data.older = flag(snapshot, "messages_omitted")
+    for row in list(public, "agents") {
+        data.agents.push(Agent {
+            id: text(row, "id"), role: text(row, "role"), heartbeat: time(row, "last_heartbeat"),
+            activity: time(row, "last_activity"), online: flag(row, "online"), active: flag(row, "active"),
+            parent: text(row, "parent"), scope: text(row, "responsibility"), task: text(row, "task_id"),
+            lifecycle: text(row, "lifecycle"), managed: flag(row, "managed"),
+        })
+    }
+    for row in list(public, "reservations") {
+        data.locks.push(Lock {
+            path: text(row, "path"), owner: text(row, "owner"), generation: count(row, "generation"),
+            expires: time(row, "expires"),
+        })
+    }
+    for row in list(public, "global_messages") { data.global.push(message(row)) }
+    for row in list(snapshot, "private_messages") { data.private.push(message(row)) }
+    for row in list(snapshot, "chat") {
+        let entry = message(row)
+        entry.recipient = if entry.sender == OPERATOR { DISPATCHER.clone() } else { OPERATOR.clone() }
+        data.chat.push(move entry)
+    }
+    if data.chat.is_empty() {
+        for row in data.private {
+            if own_chat(row) { data.chat.push(row.clone()) }
+        }
+    }
+    data.chat.sort_by_key { row => row.seq }
+    for row in list(snapshot, "tasks") {
+        data.tasks.push(Task {
+            id: text(row, "id"), title: text(row, "title"), owner: text(row, "owner"), status: text(row, "status"),
+            activity: text(row, "activity"), active: count(row, "agents_active"), launched: count(row, "agents_launched"),
+        })
+    }
+    for row in list(snapshot, "questions") {
+        let choices: Vec<str> = []
+        for choice in list(row, "choices") { choices.push(choice.as_str() ?? "") }
+        data.questions.push(Question {
+            seq: count(row, "seq"), task: text(row, "task_id"), asker: text(row, "asker"), body: text(row, "body"),
+            choices: move choices,
+        })
+    }
+    for row in list(snapshot, "reviews") {
+        data.reviews.push(Review {
+            id: text(row, "id"), task: text(row, "task_id"), title: text(row, "title"), revision: text(row, "revision"),
+            submitter: text(row, "submitter"), preview: text(row, "preview"),
+        })
+    }
+    for row in list(snapshot, "chat_tags") { data.tags.insert(count(row, "seq"), text(row, "task_id")) }
+    data
+}
+
+/// The station runs its own Dispatcher for the operator.
+pub fn Data.managed(data: Data) -> bool {
+    for agent in data.agents {
+        if agent.role == "operator" { return true }
+    }
+    false
+}
+
+/// Empty when the task is unknown.
+pub fn Data.title(data: Data, id: str) -> str {
+    for task in data.tasks {
+        if task.id == id { return task.title.clone() }
+    }
+    ""
+}
+
+pub fn Data.question(data: Data, seq: u64) -> Option<Question> {
+    for row in data.questions {
+        if row.seq == seq { return .Some(row.clone()) }
+    }
+    .None
+}

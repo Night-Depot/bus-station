@@ -1,0 +1,139 @@
+namespace bus_station.protocol
+
+priv fn lab() -> StationApp needs { std.sys.Random } fails { bus_station.store.Error, std.os.Errno } {
+    let app = StationApp.new("", "lab", "lab")
+    app.seed_lab(1000.0)?
+    app
+}
+
+priv fn lab_card(app: StationApp, task: str) -> bus_station.store.OperatorTask fails { bus_station.store.Error, std.NotFound } {
+    for card in bus_station.store.operator_tasks(app.station, "You")? { if card.id == task { return card.clone() } }
+    fail std.NotFound {}
+}
+
+priv fn lab_question(app: StationApp, task: str) -> bus_station.store.OperatorQuestion fails { bus_station.store.Error, std.NotFound } {
+    for question in bus_station.store.operator_questions(app.station, "You")? { if question.task_id == task && !question.choices.is_empty() { return question.clone() } }
+    fail std.NotFound {}
+}
+
+priv fn lab_review(app: StationApp, task: str) -> bus_station.store.Review fails { bus_station.store.Error, std.NotFound } {
+    for review in bus_station.store.pending_reviews(app.station, "You")? { if review.task_id == task { return review.clone() } }
+    fail std.NotFound {}
+}
+
+priv fn said(app: StationApp, text: str) -> u64 {
+    let count: u64 = 0
+    for msg in app.station.history { if msg.sender == DESK && msg.body.contains(text) { count += 1 } }
+    count
+}
+
+test "the lab seeds every state and keeps the operator's controls real" {
+    provide { std.sys.Host } {
+        let app = lab()?
+        let tasks = bus_station.store.operator_tasks(app.station, "You")?
+        assert tasks.len() == 12
+        for state in ["done", "assigned", "blocked", "started"] {
+            let found = false
+            for card in tasks { if card.status == state { found = true } }
+            assert found
+        }
+        assert bus_station.store.pending_reviews(app.station, "You")?.len() == 8
+        let count = bus_station.store.operator_questions(app.station, "You")?.len()
+        assert count >= 20
+        let review = lab_review(app, "LAB-101")?
+        assert review.revision == "r3" && review.preview.len() > 3000
+        assert !(try app.operator_decide_review(review.id, "wrong", true, "", 1001.0)).is_ok()
+        let question = lab_question(app, "LAB-101")?
+        assert !(try app.operator_answer(question.seq, "Invented option", true, 1001.0)).is_ok()
+        let _ = app.operator_answer(question.seq, question.choices[1], true, 1001.0)?
+        assert bus_station.store.operator_questions(app.station, "You")?.len() == count - 1
+        app.tick_lab(1, 1002.0)?
+        app.tick_lab(1, 1003.0)?
+        assert said(app, "Simulated check") == 1
+    }
+}
+
+test "the lab plays a new task through its answer, revision and approval" {
+    provide { std.sys.Host } {
+        let app = lab()?
+        app.react_lab(0, 1000.0)?
+        let sent = app.operator_submit("Try the narrow viewport", 1001.0)?
+        let task = sent.task_id ?? ""
+        app.react_lab(1, 1001.0)?
+        assert bus_station.store.operator_tasks(app.station, "You")?.len() == 13
+        let question = lab_question(app, task)?
+        let _ = app.operator_answer(question.seq, question.choices[1], true, 1002.0)?
+        let _ = app.operator_followup(task, "Also check Escape", 1002.0)?
+        app.react_lab(2, 1002.0)?
+        assert said(app, "incorporated your update") == 1
+        let first = lab_review(app, task)?
+        assert first.preview.contains("Include an error case")
+        app.operator_decide_review(first.id, "r1", false, "Add an edge case", 1003.0)?
+        app.react_lab(3, 1003.0)?
+        let second = lab_review(app, task)?
+        assert second.revision == "r2"
+        app.operator_decide_review(second.id, "r2", true, "", 1004.0)?
+        app.react_lab(4, 1004.0)?
+        app.react_lab(5, 1005.0)?
+        assert said(app, "Mock result") == 1
+        assert lab_card(app, task)?.status == "done"
+    }
+}
+
+test "the lab shows a generated title, a stopped agent and a Dispatcher failure" {
+    provide { std.sys.Host } {
+        let app = lab()?
+        let task = app.operator_submit(MOCK_REQUEST, 1001.0)?.task_id ?? ""
+        app.react_lab(1, 1001.0)?
+        assert lab_card(app, task)?.title == "Рев’ю відкритих PR"
+        let question = lab_question(app, task)?
+        let _ = app.operator_answer(question.seq, question.choices[0], true, 1002.0)?
+        app.react_lab(2, 1002.0)?
+        assert lab_card(app, task)?.title == "Виправлення відкритих PR"
+        let stopped = app.operator_submit("test-data: agent stopped", 1003.0)?.task_id ?? ""
+        let _ = app.operator_submit("test-data: dispatcher failure", 1003.0)?
+        app.react_lab(3, 1003.0)?
+        assert lab_card(app, stopped)?.status == "blocked"
+        assert said(app, "Mock agent session") == 1 && said(app, "Mock provider could not load") == 1
+    }
+}
+
+test "the lab asks through the ledger and says what was decided" {
+    provide { std.sys.Host } {
+        let app = lab()?
+        app.react_lab(0, 1000.0)?
+        assert app.pending_approvals().is_empty()
+        app.seed_lab_approvals()?
+        app.react_lab(1, 1001.0)?
+        let waiting = app.pending_approvals()
+        assert waiting.len() == 2 && said(app, "Nothing was run.") == 0
+        for request in waiting {
+            let long = request.task_id == .Some("LAB-106")
+            assert long || request.task_id == .Some("LAB-102")
+            assert request.agent == lab_card(app, request.task_id ?? "")?.owner
+            assert request.tool == if long { "Write" } else { "Bash" }
+            assert if long { request.display_lines().len() > 50 } else { request.display_lines()[0] == "command: npm test -- autosave --run" }
+            assert app.decide_approval(request.id, !long)
+        }
+        app.react_lab(2, 1002.0)?
+        app.react_lab(3, 1003.0)?
+        assert app.pending_approvals().is_empty()
+        assert said(app, "you allowed this Bash call once. Nothing was run.") == 1
+        assert said(app, "you denied this Write call. Nothing was run.") == 1
+    }
+}
+
+test "the operator's text makes one more card and the lab closes it at the end" {
+    provide { std.sys.Host } {
+        let app = lab()?
+        let task = app.operator_submit("test-data: approval", 1001.0)?.task_id ?? ""
+        app.react_lab(1, 1001.0)?
+        app.react_lab(2, 1002.0)?
+        let waiting = app.pending_approvals()
+        assert waiting.len() == 1 && waiting[0].task_id == .Some(task.clone())
+        app.close_lab()
+        assert app.pending_approvals().is_empty() && !app.decide_approval(waiting[0].id, true)
+        app.react_lab(3, 1003.0)?
+        assert said(app, "Nothing was run.") == 0
+    }
+}

@@ -1,0 +1,99 @@
+namespace bus_station.model_config
+
+/// Resolves the role models with only these two variables set.
+priv fn resolve_all(home: str, xdg: str, chosen: Option<str>) -> Settings
+    needs { std.sys.Fs } fails { bus_station.CliError, std.Malformed } {
+    let vars = std.sys.EnvMap.from([("HOME", home.clone()), ("XDG_CONFIG_HOME", xdg.clone())])?
+    provide { std.sys.Env.Fixed(move vars) } {
+        role_models(chosen)?
+    }
+}
+
+priv fn resolve(home: str, xdg: str, chosen: Option<str>) -> Model
+    needs { std.sys.Fs } fails { bus_station.CliError, std.Malformed } {
+    resolve_all(home, xdg, chosen)?.models.dispatcher
+}
+
+priv fn save(config: str, app: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$config/$app")?
+    std.sys.write_text("$config/$app/role-models.json", text)?
+}
+
+priv fn rejection(home: str, chosen: Option<str>) -> str needs { std.sys.Fs } fails { std.Malformed } {
+    let _ = resolve(home, "", chosen) catch {
+        bus_station.CliError { message } => return message,
+        _ => ?,
+    }
+    "accepted"
+}
+
+test "a missing file means Haiku and creates nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("role-models")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let home = dir.path()
+        let model = resolve(home, "", .None)?
+        assert model.provider is .Claude
+        assert model.id == "haiku"
+        assert resolve(home, "", .Some("opus"))?.id == "opus"
+        assert std.sys.Fs.list(home)?.is_empty()
+    }
+}
+
+test "an absolute XDG_CONFIG_HOME wins and a relative one is ignored" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("role-models")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let home = dir.path()
+        save("$home/.config", "bus-station", "{\"dispatcher\":{\"provider\":\"codex\",\"id\":\"from-home\"}}")?
+        save("$home/xdg", "bus-station", "{\"dispatcher\":{\"provider\":\"claude\",\"id\":\"from-xdg\"}}")?
+        let saved = resolve(home, "", .None)?
+        assert saved.provider is .Codex
+        assert saved.id == "from-home"
+        assert resolve(home, "relative", .None)?.id == "from-home"
+        assert resolve(home, "$home/xdg", .None)?.id == "from-xdg"
+        assert rejection("relative", .None)?.contains("HOME")
+    }
+}
+
+test "an explicit choice replaces only the saved Dispatcher" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("role-models")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let home = dir.path()
+        save("$home/.config", "bus-station", "{\"dispatcher\":{\"provider\":\"codex\",\"id\":\"a/b:c.1\"},\"manager\":{\"provider\":\"claude\",\"id\":\"opus\"},\"orchestrator\":null}")?
+        assert resolve(home, "", .None)?.id == "a/b:c.1"
+        let chosen = resolve(home, "", .Some("sonnet"))?
+        assert chosen.provider is .Claude
+        assert chosen.id == "sonnet"
+        let models = resolve_all(home, "", .Some("sonnet"))?.models
+        assert models.manager.id == "opus" && models.manager.provider is .Claude
+        assert models.orchestrator.id == "haiku" && models.orchestrator.provider is .Claude
+    }
+}
+
+test "invalid settings are refused with their path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("role-models")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let home = dir.path()
+        let config = "$home/.config"
+        let padding = std.bytes.Bytes.new()
+        for _ in 0..4096 { padding.push_byte(' ') }
+        let full = padding.to_str()?
+        for text in [
+            "", "[]", "{", "{\"worker\":null}",
+            "{\"manager\":{\"provider\":\"claude\",\"id\":\"opus\",\"label\":\"x\"}}",
+            "{\"manager\":{\"provider\":\"claude\"}}",
+            "{\"manager\":{\"provider\":\"Claude\",\"id\":\"opus\"}}",
+            "{\"orchestrator\":{\"provider\":\"claude\",\"id\":\"--unsafe\"}}",
+            "{\"dispatcher\":null,\"dispatcher\":null}", "{}$full",
+        ] {
+            save(config, "bus-station", text)?
+            assert rejection(home, .None)?.contains("$config/bus-station/role-models.json")
+            assert rejection(home, .Some("opus"))?.contains("role-models.json")
+        }
+        save(config, "bus-station", "{}${full[2..4096]}")?
+        assert resolve(home, "", .None)?.id == "haiku"
+    }
+}

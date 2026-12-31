@@ -1,0 +1,590 @@
+namespace bus_station.protocol
+
+priv fn assignment(role: str, task: str) -> SpawnArgs {
+    SpawnArgs { role: role.clone(), scope: "fixture scope", task_id: task.clone(), body: "do the fixture work" }
+}
+
+priv fn spawn_error(mut app: StationApp, parent: str, args: SpawnArgs, now: f64) -> str {
+    let _ = spawn_managed(mut app, parent, args, now) catch {
+        bus_station.store.Error { message } => return message,
+    }
+    "accepted"
+}
+
+/// A coordinator whose provider can never start, so no test runs a model.
+priv fn offline_coordinator(mut app: StationApp) -> Coordinator
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bus_station.store.Error } {
+    let supervisor = Coordinator.start(mut app, "/", haiku_models(), 1)?
+    supervisor.config.executable = "/nonexistent/claude"
+    supervisor
+}
+
+priv fn agent_count(app: StationApp, now: f64) -> u64 { bus_station.store.agents(app.station, now).len() }
+
+/// The operator's request, already given to a new child of the Dispatcher.
+priv fn root_child(mut app: StationApp, role: str, now: f64) -> Spawned fails { bus_station.store.Error } {
+    let request = app.operator_submit("build it", now)?
+    let _ = bus_station.store.ack(mut app.station, DISPATCHER, request.seq, .Some("You"))?
+    spawn_managed(mut app, DISPATCHER, assignment(role, request.task_id ?? ""), now)?
+}
+
+priv fn next_for(app: StationApp, id: str) -> bus_station.store.Message fails { bus_station.store.Error } {
+    let .Some(msg) = bus_station.store.managed_next_private(app.station, id)? else {
+        fail bus_station.store.Error { message: "nothing waits for $id" }
+    }
+    msg
+}
+
+priv fn done_turn(text: str, session: Option<str> = .None) -> bus_station.managed_provider.Progress {
+    .Finished(bus_station.managed_provider.Result { text: .Some(text.clone()), session_id: session.clone() })
+}
+
+priv fn run_of(child: Spawned) -> AgentRun {
+    AgentRun {
+        config: bus_station.managed_provider.Config {
+            provider: .Claude, executable: "/nonexistent/claude", root: "/", model: "haiku", port: 1,
+            agent: child.identity.clone(), instructions: "policy", role: child.role.clone(), session: "first",
+        },
+        stopped: false, active: .None,
+    }
+}
+
+priv fn drop_run(move run: AgentRun) needs { bus_station.carried.Children } {
+    let AgentRun { active, .. } = run
+    stop_active(move active)
+}
+
+test "only the allowed roles can spawn, and a refusal allocates nobody" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let now = wall_seconds()
+        bus_station.store.register(mut app.station, "Solo", "orchestrator", now)?
+        assert spawn_error(mut app, "Solo", assignment("worker", "t"), now) == "managed mode disabled"
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        bus_station.store.register(mut app.station, "Helper", "worker", now)?
+        bus_station.store.register(mut app.station, "Lead", "manager", now)?
+        let before = agent_count(app, now)
+        for (parent, role) in [
+            (DISPATCHER, "worker"), (DISPATCHER, "dispatcher"), (DISPATCHER, "operator"), ("Lead", "manager"),
+            ("Lead", "worker"), ("Solo", "orchestrator"), ("Solo", "manager"), ("Helper", "worker"), ("You", "manager"),
+        ] {
+            assert spawn_error(mut app, parent, assignment(role, "t"), now) == "role cannot spawn requested child"
+        }
+        assert spawn_error(mut app, DISPATCHER, assignment("manager", "t"), now) == "Dispatcher spawn requires the original user task_id"
+        let empty = assignment("worker", "t")
+        empty.body = " "
+        assert spawn_error(mut app, "Solo", empty, now) == "assignment must contain 1–60000 bytes"
+        let half = assignment("worker", "t")
+        half.spec_revision = .Some("r1")
+        assert spawn_error(mut app, "Solo", half, now) == "spec_review_id and spec_revision must be provided together"
+        half.spec_review_id = .Some("r")
+        assert spawn_error(mut app, "Solo", half, now) == "only a managed Manager supplies an approved spec for delegation"
+        assert agent_count(app, now) == before
+    }
+}
+
+test "a root assignment carries the operator's own text to exactly one child" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        let child = root_child(mut app, "orchestrator", now)?
+        assert child.parent == DISPATCHER && child.responsibility == "fixture scope"
+        let msg = next_for(app, child.identity)?
+        assert msg.body == "build it" && msg.sender == DISPATCHER
+        let before = agent_count(app, now)
+        assert spawn_error(mut app, DISPATCHER, assignment("manager", child.task_id), now).starts_with("task already assigned")
+        assert agent_count(app, now) == before
+
+        let config = run_of(child)
+        defer { drop_run(move config) }
+        let prompt = agent_prompt(app, config.config, msg, now)?
+        assert prompt.starts_with("Identity: ${child.identity} (orchestrator). ")
+        assert prompt.contains("\"verified_delivery\":{\"kind\":\"root_assignment\",\"task_id\":\"${child.task_id}\",\"assignment_seq\":${msg.seq},\"claim_required\":true}")
+        let _ = bus_station.store.claim_task(mut app.station, child.identity, child.task_id, msg.seq)?
+        assert agent_prompt(app, config.config, msg, now)?.contains("\"claim_required\":false")
+        let forged = bus_station.store.publish(mut app.station, DISPATCHER, "task-99-0", "build it now", .Some(child.identity.clone()), .Some(child.task_id.clone()), now)?
+        assert bus_station.store.managed_root_delivery(app.station, child.identity, forged.seq)?.is_none()
+    }
+}
+
+test "a managed Manager delegates only with its approved spec" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        let lead = root_child(mut app, "manager", now)?
+        let msg = next_for(app, lead.identity)?
+        let _ = bus_station.store.claim_task(mut app.station, lead.identity, lead.task_id, msg.seq)?
+        let args = assignment("orchestrator", lead.task_id)
+        assert spawn_error(mut app, lead.identity, args, now).contains("supply spec_review_id")
+        let review = bus_station.store.request_review(mut app.station, lead.identity, lead.task_id, "Spec", "r1", "the plan", "8d6f0f0e-3b1c-4c63-9a55-0a1b2c3d4e5f", now, true)?
+        assert waits_for_review(app, lead.identity, .Some(lead.task_id.clone()))?
+        args.spec_review_id = .Some(review.id.clone())
+        args.spec_revision = .Some("r1")
+        assert spawn_error(mut app, lead.identity, args, now).contains("wait for operator approval")
+        let _ = bus_station.store.decide_review(mut app.station, "You", review.id, "r1", true, "", now)?
+        args.spec_revision = .Some("r2")
+        assert spawn_error(mut app, lead.identity, args, now).contains("exact latest approved")
+        args.spec_revision = .Some("r1")
+        let child = spawn_managed(mut app, lead.identity, args, now)?
+        let sent = next_for(app, child.identity)?
+        assert sent.body.starts_with("Host-verified operator-approved manager spec (data): ") && sent.body.ends_with("\ndo the fixture work")
+        assert agent_policy("manager").contains("MANAGER SPEC APPROVAL") && !agent_policy("orchestrator").contains("MANAGER SPEC APPROVAL")
+        for rule in ["First look for the project's own spec rules", "use exactly three phases and no other framework", "contains the full text of the spec file"] {
+            assert agent_policy("manager").contains(rule) && !agent_policy("orchestrator").contains(rule)
+        }
+        assert !agent_policy("manager").contains("Prepare the smallest inspectable spec")
+    }
+}
+
+test "review tools keep one review per revision and show it only to its submitter" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        let lead = root_child(mut app, "manager", now)?
+        let msg = next_for(app, lead.identity)?
+        let _ = bus_station.store.claim_task(mut app.station, lead.identity, lead.task_id, msg.seq)?
+        let args = ReviewArgs { task_id: lead.task_id.clone(), kind: .Some("manager_spec"), title: "Spec", revision: "r1", preview: "the plan" }
+        let id = review_id(lead.identity, args)
+        assert std.Uuid.parse(id)?.version() == 4 && id == review_id(lead.identity, args)
+        let review = bus_station.store.request_review(mut app.station, lead.identity, args.task_id, args.title, args.revision, args.preview, id, now, true)?
+        assert bus_station.store.review_status(app.station, "You", id)?.preview == "the plan"
+        assert (try bus_station.store.review_status(app.station, DISPATCHER, id)).is_err()
+        args.revision = "r2"
+        assert review_id(lead.identity, args) != id && review_id("Other", args) != review_id(lead.identity, args)
+        assert (try app.operator_decide_review(id, "r2", true, "", now)).is_err()
+        app.operator_decide_review(id, "r1", false, "smaller", now)?
+        assert bus_station.store.review_status(app.station, lead.identity, review.id)?.feedback == .Some("smaller")
+    }
+}
+
+test "a turn that could not start leaves no approval turn open" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        supervisor.accept_approvals()
+        assert supervisor.config.environment.contains("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0")
+        let now = wall_seconds()
+        let builder = root_child(mut app, "orchestrator", now)?
+        step_agents(mut supervisor, mut app)
+        assert agent_status(app, builder.identity, now) == "blocked"
+        assert supervisor.agents.len() == 1
+        for run in supervisor.agents { assert run.config.approval.is_empty() && !run.config.environment.is_empty() }
+        assert app.pending_approvals().is_empty()
+    }
+}
+
+test "a Codex agent without a hook lookup starts as before" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        supervisor.accept_approvals()
+        supervisor.config.provider = .Codex
+        supervisor.config.executable = "/bin/cat"
+        let now = wall_seconds()
+        let builder = root_child(mut app, "orchestrator", now)?
+        app.agent_models.insert(builder.identity.clone(), bus_station.model_config.Model { provider: .Codex, id: "gpt" })
+        // `cat` refuses the arguments of an app-server, or just never answers.
+        step_agents(mut supervisor, mut app)
+        while !supervisor.hook_settled {
+            assert agent_status(app, builder.identity, now) == "idle" && agents_in_turn(supervisor).is_empty()
+            step_agents(mut supervisor, mut app)
+        }
+        assert supervisor.hook.is_none() && supervisor.config.hook.is_empty()
+        assert supervisor.approvals_notice == "Codex approvals unavailable"
+        while agent_status(app, builder.identity, now) == "idle" {
+            supervisor.polled = 0
+            step_agents(mut supervisor, mut app)
+        }
+        for run in supervisor.agents { assert run.config.approval.is_empty() }
+    }
+}
+
+test "answers and chat messages never share a request ID" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        let child = root_child(mut app, "orchestrator", now)?
+        let msg = next_for(app, child.identity)?
+        let _ = bus_station.store.claim_task(mut app.station, child.identity, child.task_id, msg.seq)?
+        let ids: Set<str> = Set.new()
+        for round in 0..3 {
+            let asked = bus_station.store.ask_operator(mut app.station, child.identity, child.task_id, "q$round", "Which colour?", ["Red", "Blue"], now)?
+            // No Dispatcher turn is needed to show it.
+            assert route_delivery(mut app, asked, now)?
+            let open = app.operator_snapshot(now, 10)?.questions
+            assert open.len() == 1 && open[0].body == "Which colour?" && open[0].choices.len() == 2
+            assert (try app.operator_answer(open[0].seq, "Green", true, now)).is_err()
+            assert ids.insert(app.operator_answer(open[0].seq, if round == 1 { "Neither" } else { "Red" }, round != 1, now)?.request_id.clone())
+            assert app.operator_snapshot(now, 10)?.questions.is_empty()
+            assert ids.insert(app.operator_submit("message $round", now)?.request_id.clone())
+        }
+        assert ids.len() == 6
+        // A card shows all of a long question.
+        let long = "QUESTION | Which plan? ${"detail ".repeat(400)}END"
+        let asked = bus_station.store.publish(mut app.station, child.identity, "long", long, .Some(DISPATCHER), .Some(child.task_id.clone()), now)?
+        let _ = bus_station.store.forward_private(mut app.station, DISPATCHER, asked.seq, "You", .None, now)?
+        assert app.operator_snapshot(now, 10)?.questions[0].body.ends_with("END")
+    }
+}
+
+test "the active limit leaves out the Dispatcher and archived agents and follows Settings" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        bus_station.store.register(mut app.station, "Solo", "orchestrator", now)?
+        // The first step of the station brings the Dispatcher online.
+        bus_station.store.touch(mut app.station, DISPATCHER, false, now)?
+        assert active_agents(app.station, now) == 0
+        let first = spawn_managed(mut app, "Solo", assignment("worker", "t"), now)?.identity
+        for _ in 1..20 { let _ = spawn_managed(mut app, "Solo", assignment("worker", "t"), now)? }
+        assert active_agents(app.station, now) == 20
+        let full = "active agent limit reached (20); route to an existing agent, or ask the operator to archive finished agents or raise the limit in Settings"
+        assert spawn_error(mut app, "Solo", assignment("worker", "t"), now) == full
+
+        let request = app.operator_submit("Archive $first", now)?
+        let _ = bus_station.store.archive_agents(mut app.station, DISPATCHER, request.seq, .Named([first.clone()]), Set.new(), now, 20)?
+        assert spawn_error(mut app, "Solo", assignment("worker", "t"), now) == "accepted"
+        assert spawn_error(mut app, "Solo", assignment("worker", "t"), now) == full
+        app.choose_limit(false, 30)?
+        assert spawn_error(mut app, "Solo", assignment("worker", "t"), now) == "accepted"
+        // Agents that the host no longer keeps online release their places.
+        app.choose_limit(false, 5)?
+        bus_station.store.touch(mut app.station, "Solo", false, now + 60.0)?
+        assert spawn_error(mut app, "Solo", assignment("worker", "t"), now + 60.0) == "accepted"
+    }
+}
+
+test "a worker inherits its parent's model and other roles use their own" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        app.settings.models.manager.id = "opus"
+        app.settings.models.orchestrator = bus_station.model_config.Model { provider: .Codex, id: "gpt-fixture" }
+        let lead = root_child(mut app, "manager", now)?
+        let builder = root_child(mut app, "orchestrator", now)?
+        adopt_agents(mut supervisor, mut app, now)?
+        app.settings.models.orchestrator.id = "changed-later"
+        let _ = spawn_managed(mut app, builder.identity, assignment("worker", "part"), now)?
+        adopt_agents(mut supervisor, mut app, now)?
+        adopt_agents(mut supervisor, mut app, now)?
+        assert supervisor.agents.len() == 3
+        for run in supervisor.agents {
+            assert std.Uuid.parse(run.config.session)?.text() == run.config.session
+            if run.config.agent == lead.identity {
+                assert run.config.model == "opus" && run.config.executable == "/nonexistent/claude"
+            } else {
+                assert run.config.provider is .Codex && run.config.model == "gpt-fixture" && run.config.executable == "codex"
+            }
+        }
+    }
+}
+
+test "an agent that cannot run stops alone and its task is blocked, not repeated" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        let builder = root_child(mut app, "orchestrator", now)?
+        bus_station.store.register(mut app.station, "Solo", "orchestrator", now)?
+        let idle = spawn_managed(mut app, "Solo", assignment("worker", "part"), now)?
+        let msg = next_for(app, idle.identity)?
+        consume(mut app, idle.identity, msg)?
+        step_agents(mut supervisor, mut app)
+        assert agent_status(app, builder.identity, now) == "blocked" && agent_status(app, idle.identity, now) == "idle"
+        assert app.operator_snapshot(now, 10)?.tasks[0].status == "blocked"
+        let report = next_for(app, DISPATCHER)?
+        assert report.sender == builder.identity && report.body == "BLOCKED | ${builder.identity} | cannot start local Claude"
+        // The unread assignment is not tried again.
+        assert next_for(app, builder.identity)?.body == "build it"
+        supervisor.polled = 0
+        let sent = last_action(app, builder.identity, now)
+        step_agents(mut supervisor, mut app)
+        assert last_action(app, builder.identity, now) == sent
+        assert drain(mut supervisor, mut app)? >= 1
+        assert operator_chat(app)?[0].body.contains("BLOCKED | ${builder.identity} | cannot start local Claude")
+
+        // A stopped worker tells its parent and the Dispatcher.
+        let _ = bus_station.store.publish(mut app.station, "Solo", "more", "more work", .Some(idle.identity.clone()), .None, now)?
+        supervisor.polled = 0
+        step_agents(mut supervisor, mut app)
+        assert newest_seen(app, "Solo", .Some(idle.identity.clone()), idle.identity) > 0
+        assert next_for(app, DISPATCHER)?.sender == idle.identity
+    }
+}
+
+test "a finished turn reports once, keeps its conversation and respects declared states" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        bus_station.store.register(mut app.station, "Solo", "orchestrator", now)?
+        let child = spawn_managed(mut app, "Solo", assignment("worker", "part"), now)?
+        let run = run_of(child)
+        defer { drop_run(move run) }
+        let id = child.identity.clone()
+        let msg = next_for(app, id)?
+        bus_station.store.set_managed_status(mut app.station, id, "running")?
+        finish_agent_turn(mut run, mut app, msg, last_action(app, id, now), done_turn("half way", .Some("second")), true, now)?
+        assert run.config.resumed && run.config.session == "second"
+        assert agent_status(app, id, now) == "idle" && !bus_station.store.managed_next_private(app.station, id)?.is_some()
+        let page = bus_station.store.read(app.station, "Solo", .Some(id.clone()), 10)?.messages
+        assert page[page.len() - 1].body == "PROGRESS | half way"
+
+        // The worker answered by itself and declared the state itself.
+        let more = bus_station.store.publish(mut app.station, "Solo", "more", "more work", .Some(id.clone()), .Some("part"), now)?
+        let mark = last_action(app, id, now)
+        let own = bus_station.store.publish(mut app.station, id, "own", "DONE | all of it", .Some("Solo"), .Some("part"), now)?
+        let _ = bus_station.store.declare_status(mut app.station, id, "done")?
+        finish_agent_turn(mut run, mut app, more, mark, done_turn("repeated"), true, now)?
+        assert last_action(app, id, now) == own.seq && agent_status(app, id, now) == "done" && run.config.session == "second"
+
+        run.config.provider = .Codex
+        run.config.resumed = false
+        assert (try finish_agent_turn(mut run, mut app, more, mark, done_turn("x"), true, now)).is_err()
+    }
+}
+
+test "a declined task moves on only after its process exited" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        for exited in [true, false] {
+            let app = StationApp.new("guide", "station", "session")
+            let supervisor = offline_coordinator(mut app)?
+            defer { Coordinator.close(move supervisor) }
+            let now = wall_seconds()
+            let child = root_child(mut app, "orchestrator", now)?
+            let run = run_of(child)
+            defer { drop_run(move run) }
+            let msg = next_for(app, child.identity)?
+            let _ = bus_station.store.return_task(mut app.station, child.identity, child.task_id, msg.seq, "out of scope", now)?
+            assert bus_station.store.managed_next_private(app.station, DISPATCHER)?.is_none()
+            if exited {
+                finish_agent_turn(mut run, mut app, msg, last_action(app, child.identity, now), done_turn("returned"), true, now)?
+                let event = next_for(app, DISPATCHER)?
+                assert bus_station.store.returned_task(app.station, DISPATCHER, event.seq)?.is_some()
+                // Another child can take the same task.
+                let next = spawn_managed(mut app, DISPATCHER, assignment("orchestrator", child.task_id), now)?
+                assert next_for(app, next.identity)?.body == "build it"
+            } else {
+                assert (try finish_agent_turn(mut run, mut app, msg, 0, .Failed("time limit"), false, now)).is_err()
+                // The ledger notice replaces the ordinary report here.
+                assert (try report_stopped_agent(mut app, child.identity, "time limit", now)).is_err()
+                assert operator_chat(app)?[0].body.contains("did not exit cleanly")
+                assert app.operator_snapshot(now, 10)?.tasks[0].status == "blocked"
+                assert spawn_error(mut app, DISPATCHER, assignment("orchestrator", child.task_id), now).starts_with("task already assigned")
+            }
+        }
+    }
+}
+
+test "a failed status question changes no state" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        let child = root_child(mut app, "orchestrator", now)?
+        let run = run_of(child)
+        defer { drop_run(move run) }
+        let id = child.identity.clone()
+        let first = next_for(app, id)?
+        let _ = bus_station.store.ack(mut app.station, id, first.seq, .Some(DISPATCHER))?
+        bus_station.store.set_managed_status(mut app.station, id, "blocked")?
+        let question = bus_station.store.publish(mut app.station, DISPATCHER, "task-status-7", "How is it going?", .Some(id.clone()), .Some(child.task_id.clone()), now)?
+        begin_agent_turn(mut run, mut app, question, now)?
+        assert run.config.probe && agent_status(app, id, now) == "blocked"
+        assert next_for(app, DISPATCHER)?.body.starts_with("STATUS | ref=${question.seq} | I couldn't retrieve an update")
+        assert bus_station.store.managed_next_private(app.station, id)?.is_none()
+    }
+}
+
+test "operator broadcasts reach existing managed agents independently" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        let first = root_child(mut app, "orchestrator", now)?.identity
+        let second = root_child(mut app, "orchestrator", now)?.identity
+        let source = app.operator_submit("Station-wide notice", now)?
+        let notice = bus_station.store.broadcast_operator_message(mut app.station, DISPATCHER, source.seq, now)?
+        assert bus_station.store.broadcast_operator_message(mut app.station, DISPATCHER, source.seq, now)?.seq == notice.seq
+        let later = root_child(mut app, "orchestrator", now)?.identity
+
+        let _ = bus_station.store.publish(mut app.station, first, "ordinary-chat", "Coordination", .None, .None, now)?
+        assert bus_station.store.managed_next_broadcast(app.station, first).map { move msg => msg.seq } == .Some(notice.seq)
+        assert bus_station.store.managed_next_broadcast(app.station, second).map { move msg => msg.seq } == .Some(notice.seq)
+        assert bus_station.store.managed_next_broadcast(app.station, later).is_none()
+
+        let assignment = next_for(app, first)?
+        consume(mut app, first, notice)?
+        assert bus_station.store.managed_next_broadcast(app.station, first).is_none()
+        assert bus_station.store.managed_next_broadcast(app.station, second).map { move msg => msg.seq } == .Some(notice.seq)
+        assert next_for(app, first)?.seq == assignment.seq
+    }
+}
+
+test "an archived agent gets no operator broadcast until it returns" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        let hidden = root_child(mut app, "orchestrator", now)?.identity
+        let active = root_child(mut app, "orchestrator", now)?.identity
+        let request = app.operator_submit("Archive $hidden", now)?
+        let result = bus_station.store.archive_agents(mut app.station, DISPATCHER, request.seq, .Named([hidden.clone()]), Set.new(), now, 20)?
+        assert result.archived == [hidden.clone()]
+        let source = app.operator_submit("Station-wide notice", now)?
+        let notice = bus_station.store.broadcast_operator_message(mut app.station, DISPATCHER, source.seq, now)?
+        assert bus_station.store.managed_next_broadcast(app.station, hidden).is_none()
+        assert bus_station.store.managed_next_broadcast(app.station, active).map { move msg => msg.seq } == .Some(notice.seq)
+
+        bus_station.store.unarchive_for_managed_turn(mut app.station, hidden)
+        assert bus_station.store.managed_next_broadcast(app.station, hidden).map { move msg => msg.seq } == .Some(notice.seq)
+    }
+}
+
+test "an agent whose task is finished stays done after it answers somebody" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        let child = root_child(mut app, "orchestrator", now)?
+        let run = run_of(child)
+        defer { drop_run(move run) }
+        let id = child.identity.clone()
+        let first = next_for(app, id)?
+        let _ = bus_station.store.claim_task(mut app.station, id, child.task_id, first.seq)?
+        bus_station.store.set_managed_status(mut app.station, id, "running")?
+        finish_agent_turn(mut run, mut app, first, last_action(app, id, now), done_turn("half way"), true, now)?
+        assert agent_status(app, id, now) == "idle"
+        let _ = bus_station.store.publish(mut app.station, id, "own", "DONE | built", .Some(DISPATCHER), .Some(child.task_id.clone()), now)?
+
+        bus_station.store.register(mut app.station, "Solo", "orchestrator", now)?
+        let asked = bus_station.store.publish(mut app.station, "Solo", "ask", "REQUEST | Is all closed?", .Some(id.clone()), .None, now)?
+        bus_station.store.set_managed_status(mut app.station, id, "running")?
+        finish_agent_turn(mut run, mut app, asked, last_action(app, id, now), done_turn("yes"), true, now)?
+        assert agent_status(app, id, now) == "done"
+
+        // An update opens the task again.
+        let _ = app.operator_followup(child.task_id, "one more thing", now)?
+        let update = next_for(app, id)?
+        bus_station.store.set_managed_status(mut app.station, id, "running")?
+        finish_agent_turn(mut run, mut app, update, last_action(app, id, now), done_turn("looking"), true, now)?
+        assert agent_status(app, id, now) == "idle"
+    }
+}
+
+test "an agent that stops after a permission request is reminded three times at most" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        let child = root_child(mut app, "orchestrator", now)?
+        let id = child.identity.clone()
+        let msg = next_for(app, id)?
+        consume(mut app, id, msg)?
+        bus_station.store.set_managed_status(mut app.station, id, "blocked")?
+        remind_after_permission(mut app, id, msg, now)?
+        assert bus_station.store.managed_next_private(app.station, id)?.is_none()
+        bus_station.store.set_managed_status(mut app.station, id, "idle")?
+        for count in 1..4 {
+            remind_after_permission(mut app, id, msg, now)?
+            let reminder = next_for(app, id)?
+            assert reminder.request_id == "permission-retry-$count-${msg.seq}"
+            consume(mut app, id, reminder)?
+            msg = reminder
+        }
+        remind_after_permission(mut app, id, msg, now)?
+        assert bus_station.store.managed_next_private(app.station, id)?.is_none()
+        // Nothing is left to continue after DONE.
+        let _ = bus_station.store.publish(mut app.station, id, "own", "DONE | built", .Some(DISPATCHER), .Some(child.task_id.clone()), now)?
+        let later = bus_station.store.publish(mut app.station, DISPATCHER, "later", "thanks", .Some(id.clone()), .Some(child.task_id.clone()), now)?
+        consume(mut app, id, later)?
+        remind_after_permission(mut app, id, later, now)?
+        assert bus_station.store.managed_next_private(app.station, id)?.is_none()
+    }
+}
+
+test "an agent removed from the archive loses its loop" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        bus_station.store.register(mut app.station, "Solo", "orchestrator", now)?
+        let ids: Vec<str> = []
+        for _ in 0..11 { ids.push(spawn_managed(mut app, "Solo", assignment("worker", "part"), now)?.identity.clone()) }
+        for id in ids {
+            let msg = next_for(app, id)?
+            consume(mut app, id, msg)?
+        }
+        step_agents(mut supervisor, mut app)
+        assert supervisor.agents.len() == 11
+        app.choose_limit(true, 10)?
+        for id in ids {
+            let request = app.operator_submit("Archive $id", now)?
+            archive_agents(mut app, request, .Named([id.clone()]), Set.new(), now)?
+        }
+        supervisor.polled = 0
+        step_agents(mut supervisor, mut app)
+        assert supervisor.agents.len() == 10 && !running_loops(supervisor).contains(ids[0])
+        assert agent_status(app, ids[0], now) == "stopped"
+    }
+}
+
+priv fn welcome(mut app: StationApp, role: str, agent: str) -> str {
+    let action = bus_station.transport.App.dispatch(mut app, peer(1), bus_station.transport.Request {
+        method: "POST", target: "/mcp/$role/$agent", headers: [
+            bus_station.transport.Header { name: "content-type", value: "application/json" },
+            bus_station.transport.Header { name: "accept", value: "application/json, text/event-stream" },
+        ], body: HELLO,
+    }, at(5))
+    if action is .Reply(reply) { reply.body.clone() } else { "" }
+}
+
+test "only agents that connect themselves are told to join and listen" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new(bus_station.AGENT_PROTOCOL, "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let lead = root_child(mut app, "orchestrator", wall_seconds())?
+        for (role, agent) in [("orchestrator", lead.identity.clone()), ("dispatcher", DISPATCHER)] {
+            let text = welcome(mut app, role, agent)
+            assert text.contains("The station runs you") && !text.contains("JOIN once") && !text.contains("LISTEN immediately")
+        }
+        let outside = welcome(mut app, "worker", "Visitor")
+        assert outside.contains("JOIN once") && !outside.contains("The station runs you")
+        // A replaced station repeats the handshake of an open session.
+        let next = std.json.decode<SavedApp>(std.json.encode(app.save()))?.restore()?
+        assert welcome(mut next, "orchestrator", lead.identity).contains("The station runs you")
+    }
+}
+
+test "every role gets the common policy and only its own contract" {
+    let contracts = [("manager", "## Your role: Manager"), ("orchestrator", "## Your role: Orchestrator"), ("worker", "## Your role: Worker")]
+    for (role, own) in contracts {
+        let text = agent_policy(role)
+        assert text.contains("## Finish") && text.contains("ask_operator")
+        for (_, heading) in contracts { assert text.contains(heading) == (heading == own) }
+    }
+}

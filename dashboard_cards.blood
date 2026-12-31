@@ -1,0 +1,119 @@
+/// Open questions in the chat and tool requests above Settings. The host draws them from its
+/// own data, so what the operator answers is what the station will apply.
+namespace bus_station.dashboard
+
+/// Below this width the decision labels would be cut.
+priv const MIN_CARD_WIDTH: u64 = 14
+
+/// The rows that must be read before Allow is offered.
+priv struct Card {
+    /// Body rows that show the call, in order. Allow needs all of them seen.
+    parts: Vec<(u64, u64)>,
+    total: u64,
+    allow: u64,
+}
+
+/// One line of a question. A leading number such as (1) or 2. stands out.
+priv fn question_line(line: str, width: u64, target: Option<Target>) -> Vec<Row> {
+    let rows = wrap("  ${full(line)}", width, target, .None)
+    rows[0].margin = std.num.min<u64>(rows[0].text.len(), 2)
+    let words = std.text.split_whitespace(rows[0].text)
+    if words.is_empty() { return rows }
+    let token = words[0]
+    let number: str = std.text.strip_prefix(token, "(") ?? token.clone()
+    let digits = std.text.skip_bytes(number, 0, { c => std.text.is_ascii_digit(c) })
+    let end = if digits < number.len() { number.byte(digits) } else { 0 }
+    if digits == 0 || digits > 2 || digits + 1 != number.len() || (end != ')' && end != '.') { return rows }
+    let at = (rows[0].text.find(token) ?? 0) + token.len()
+    rows[0].spans = [Span { end: at, tone: .Some(.Yellow) }]
+    if at < rows[0].text.len() { rows[0].spans.push(Span { end: rows[0].text.len(), tone: .None }) }
+    rows
+}
+
+priv fn question_rows(data: Data, question: Question, width: u64) -> Vec<Row> {
+    let reply: Option<Target> = .Some(.Reply { seq: question.seq })
+    let title = data.title(question.task)
+    let heading: Vec<Part> = [part("Your input needed", .Some(.Yellow))]
+    if !title.is_empty() {
+        heading.push(part(" · ", .Some(.Grey)))
+        heading.append_move(title_parts(visible(title, 72), .Some(.Grey)))
+    }
+    let rows: Vec<Row> = [styled(heading, width, reply)]
+    for line in question_items(human_question(question.body)) {
+        rows.append_move(question_line(line, width, reply))
+    }
+    if asks_for_permission(question.body) {
+        rows.append_move(wrap("  Reply sends text only. Tool requests appear here as approval cards.",
+            width, .None, .Some(.Grey)))
+    }
+    for choice in question.choices {
+        rows.append_move(choice_rows(question.seq, choice, "  ▸ ", width))
+    }
+    rows.push(single(if question.choices.is_empty() { "  ↳ Reply here" } else { "  ↳ Other answer…" }, width, reply, .Some(.Cyan)))
+    rows
+}
+
+priv fn allow_row(id: u64, width: u64) -> Row {
+    single("  ▸ Allow once", width, .Some(.Decision { id, allow: true }), .Some(.Green))
+}
+
+priv fn add_card(request: bus_station.operator_ui.Approval, width: u64, mut rows: Vec<Row>) -> Card {
+    let parts: Vec<(u64, u64)> = []
+    for row in wrap("⚠ Approval needed · ${full(request.agent)} · ${full(request.tool)}", width, .None, .Some(.Yellow)) {
+        parts.push((rows.len(), parts.len()))
+        rows.push(row.clone())
+    }
+    rows.push(single("  Task: ${if request.task.is_empty() { "none" } else { visible(request.task, 100) }}", width, .None, .Some(.Grey)))
+    for line in request.lines {
+        for row in wrap(full(line), width - 4, .None, .None) {
+            parts.push((rows.len(), parts.len()))
+            rows.push(Row { text: "  │ ${row.text}" })
+        }
+    }
+    let allow = rows.len()
+    rows.push(single("  Allow once: read all of it first", width, .None, .Some(.Grey)))
+    rows.push(single("  ▸ Deny", width, .Some(.Decision { id: request.id, allow: false }), .Some(.Red)))
+    Card { total: parts.len(), parts: move parts, allow }
+}
+
+/// Compact fallback for a terminal too small for the full card.
+priv fn approval_links(requests: Vec<bus_station.operator_ui.Approval>, width: u64, limit: u64) -> Vec<Row> {
+    if requests.is_empty() || limit == 0 { return [] }
+    let request = requests[0]
+    [single("  ▸ Approval · ${visible(request.agent, 80)} · ${visible(request.tool, 80)} · Enlarge window",
+        width, .Some(.Approvals { id: .Some(request.id) }), .Some(.Yellow))]
+}
+
+/// Lay out one request in the space above Settings. Read long commands in
+/// pages while keeping the decision buttons at the bottom of the panel.
+priv fn approval_panel(request: bus_station.operator_ui.Approval, width: u64, room: u64,
+    offset: u64, mut seen: Set<u64>, readable: bool) -> (Vec<Row>, u64) {
+    if room < 5 || width < MIN_CARD_WIDTH {
+        return (approval_links([request.clone()], width, room), 0)
+    }
+    let all: Vec<Row> = []
+    let card = add_card(request, width, mut all)
+    let content = card.allow
+    let paged = content + 2 > room
+    let capacity = room - (if paged { 3 } else { 2 })
+    let start = if paged { std.num.min(offset, content - 1) } else { 0 }
+    let end = std.num.min(start + capacity, content)
+    let rows: Vec<Row> = []
+    for i in start..end {
+        rows.push(all[i].clone())
+    }
+    if readable {
+        for part in card.parts {
+            if part.0 >= start && part.0 < end { let _ = seen.insert(part.1) }
+        }
+    }
+    let next = if end < content { end } else { 0 }
+    if paged {
+        while rows.len() < capacity { rows.push(Row { text: "" }) }
+        let label = if next == 0 { "  ▸ Back to start" } else { "  ▸ Show more lines" }
+        rows.push(single(label, width, .Some(.Fold { id: request.id }), .Some(.Cyan)))
+    }
+    rows.push(if seen.len() == card.total { allow_row(request.id, width) } else { all[card.allow].clone() })
+    rows.push(all[card.allow + 1].clone())
+    (move rows, next)
+}

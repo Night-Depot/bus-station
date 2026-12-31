@@ -1,0 +1,192 @@
+/// The lists behind the board and the views where the operator decides.
+namespace bus_station.dashboard
+
+priv const REVIEWS: str = ",\"reviews\":[{\"id\":\"R1\",\"task_id\":\"T1\",\"title\":\"Bell spec\",\"revision\":\"v:1\",\"submitter\":\"Conductor\",\"preview\":\"first\\n\\u001b[31mred\\nlast\"}]"
+
+/// `json` writes an empty review list first, so replace it.
+priv fn reviewing() -> str { json(managed()).replace(",\"reviews\":[]", REVIEWS) }
+
+priv fn shown(mut screen: Screen, view: View) -> str {
+    open_view(mut screen, view)
+    settle(mut screen)
+}
+
+test "each list shows its own rows and says when it is empty" {
+    let fixture = managed()
+    fixture.global = [said(8, "Express", "REROUTE | ${"x".repeat(200)}END", "")]
+    fixture.private = [said(9, "Express", "to the lead", ",\"recipient\":\"Conductor\",\"acknowledged\":true")]
+    let screen = start(fixture)
+    let agents = shown(mut screen, .Agents)
+    assert agents.contains("Agents  ·  4 registered") && agents.contains("  Archive finished agents")
+    assert agents.contains("  Conductor · manager ●  ·  Fix the bell") && agents.contains("     └─ Local-1 · worker ✓")
+    assert shown(mut screen, .Locks).contains("  src/a.rs  ← Express  · gen 4 · 31s left")
+    assert shown(mut screen, .Global).contains("  REROUTE · #8  100s ago  Express")
+    let _ = tap(mut screen, "\t")
+    assert tap(mut screen, "\r").contains("END") && screen.expanded.contains(8)
+    let chats = shown(mut screen, .PrivateList)
+    assert chats.contains("Private Chats  ·  1 dialogs") && chats.contains("  ▸ Conductor ↔ Express  ·  1 messages  ·  0 unacked")
+    let _ = tap(mut screen, "\t")
+    assert tap(mut screen, "\r").contains("  #9 ACK  Express → Conductor · 100s ago\n    to the lead")
+    let tasks = shown(mut screen, .Tasks)
+    assert tasks.contains("Let Dispatcher choose · no task selected") && tasks.contains("▸ Fix the bell\n  In progress · Conductor  ·  1/3 agents")
+    assert tasks.contains("  Blocked · Unassigned")
+    assert shown(mut screen, .Reviews).contains("No reviews waiting.")
+    assert shown(mut screen, .Questions).contains("No questions waiting.")
+    let empty = start(Fixture {})
+    for (view, text) in [(View.Agents, "No registered agents."), (.Global, "No global messages."), (.PrivateList, "No private chats.")] {
+        assert shown(mut empty, view).contains(text)
+    }
+    assert !shown(mut empty, .Agents).contains("Archive")
+}
+
+test "a task picked in the list takes the next message" {
+    let screen = start(managed())
+    let _ = shown(mut screen, .Tasks)
+    let _ = tap(mut screen, "\t")
+    let _ = tap(mut screen, "\t")
+    assert tap(mut screen, "\r").contains("Updating task: Fix the bell · Esc detaches")
+    let _ = tap(mut screen, "more")
+    let _ = tap(mut screen, "\r")
+    assert screen.take_events() == [.FollowUp { task: "T1", text: "more" }]
+}
+
+test "a revision is approved only by its own chosen button" {
+    let screen = start(managed())
+    screen.load(reviewing(), 0)
+    let _ = shown(mut screen, .Reviews)
+    let preview = tap(mut screen, "\r")
+    assert screen.view == (.Review { id: "R1", revision: "v:1" })
+    assert preview.contains("Revision v:1 · Conductor") && preview.contains("  \\u{1b}[31mred") && preview.contains("✓ Approve this revision")
+    // Enter alone decides nothing, and neither does a burst.
+    let _ = tap(mut screen, "\r")
+    send(mut screen, "\t\r", 90 * SECOND)
+    assert screen.take_events().is_empty()
+    let _ = settle(mut screen)
+    let _ = tap(mut screen, "\r")
+    let events = screen.take_events()
+    assert events == [.Approve { id: "R1", revision: "v:1" }] && screen.view is .Reviews
+    screen.failed(events[0], "stale review")
+    assert screen.view is .Review { .. } && settle(mut screen).contains("Could not send: stale review")
+    // Another revision took its place.
+    screen.load(reviewing().replace("v:1", "v:2"), 0)
+    let gone = settle(mut screen)
+    assert gone.contains("This revision is no longer pending.") && !gone.contains("Approve this")
+}
+
+test "a note to a review is kept apart from the chat draft" {
+    let screen = start(managed())
+    screen.load(reviewing(), 0)
+    let _ = tap(mut screen, "chat text")
+    let _ = shown(mut screen, .Review { id: "R1", revision: "v:1" })
+    let _ = shown(mut screen, .Feedback { id: "R1", revision: "v:1" })
+    let note = tap(mut screen, "smaller")
+    assert note.contains("Request Changes") && note.contains("Feedback › smaller") && note.contains("Enter sends feedback")
+    // An approval interrupts the note; both drafts stay.
+    screen.set_approvals([request(1, ["command: ls"])])
+    assert tap(mut screen, "\x1b[112;10u").contains("command: ls")
+    screen.set_approvals([])
+    let _ = shown(mut screen, .Review { id: "R1", revision: "v:1" })
+    assert shown(mut screen, .Feedback { id: "R1", revision: "v:1" }).contains("Feedback › smaller")
+    let _ = tap(mut screen, "\r")
+    let events = screen.take_events()
+    assert events == [.RequestChanges { id: "R1", revision: "v:1", text: "smaller" }] && !(screen.view is .Feedback { .. })
+    screen.failed(events[0], "stale review")
+    let back = settle(mut screen)
+    assert back.contains("Feedback › smaller") && back.contains("Not sent: stale review")
+    let _ = tap(mut screen, "\x1b[27u")
+    let _ = tap(mut screen, "\x1b[27u")
+    go_to_chat(mut screen)
+    assert settle(mut screen).contains("› chat text")
+}
+
+test "a question is answered from its own view" {
+    let screen = start(asking())
+    let listed = shown(mut screen, .Questions)
+    assert listed.contains("▸ Fix the bell · Express\n  Which colour?")
+    let open = tap(mut screen, "\r")
+    assert open.contains("Your Input Needed") && open.contains("Choose an answer\n▸ Red\n▸ Blue\n↳ Other answer…")
+    assert open.contains("TASK  Fix the bell   ·   FROM  Express")
+    let _ = tap(mut screen, "\r")
+    assert screen.take_events().is_empty()
+    let _ = tap(mut screen, "\t")
+    let _ = tap(mut screen, "\t")
+    let _ = tap(mut screen, "\r")
+    assert screen.take_events() == [.Choose { seq: 5, choice: "Blue" }] && screen.view is .Owner
+    let _ = shown(mut screen, .Question { seq: 5 })
+    for _ in 0..3 { let _ = tap(mut screen, "\t") }
+    assert tap(mut screen, "\r").contains("Answering: Fix the bell")
+    assert shown(mut screen, .Question { seq: 6 }).contains("This question is no longer waiting.")
+}
+
+test "a role model is chosen in Settings" {
+    let screen = start(managed())
+    let settings = shown(mut screen, .Settings)
+    assert settings.contains("Bus Station  /  Settings\n‹ Esc back\nDispatcher · Claude / Haiku\n  ▸ Browse Codex models")
+    let _ = tap(mut screen, "\t")
+    let _ = tap(mut screen, "\t")
+    assert tap(mut screen, "\r").contains("Dispatcher · Codex Models\n‹ Esc back\n○ GPT X")
+    let _ = tap(mut screen, "\t")
+    let _ = tap(mut screen, "\r")
+    let events = screen.take_events()
+    assert events == [.SelectModel { role: "Dispatcher", provider: "Codex", id: "gpt-x" }]
+    screen.failed(events[0], "disk is full")
+    assert settle(mut screen).contains("Model not saved: disk is full\n○ GPT X")
+    let next = screen.settings.clone()
+    next.roles[0].model = next.catalog[2].clone()
+    next.roles[1].warning = "Manager model is unavailable"
+    screen.set_settings(next)
+    assert settle(mut screen).contains("● GPT X · selected")
+    let _ = tap(mut screen, "\x1b[27u")
+    assert settle(mut screen).contains("Manager · Claude / Haiku\nManager model is unavailable")
+}
+
+test "agent limits are chosen in Settings" {
+    let screen = start(managed())
+    assert shown(mut screen, .Settings).contains("Active agents · 20\nArchived agents · 20")
+    let limits = shown(mut screen, .Limits { archived: true })
+    assert limits.contains("Archived Agents\n‹ Esc back\n○ 5\n○ 10\n○ 15\n● 20 · selected")
+    let _ = tap(mut screen, "\t")
+    let _ = tap(mut screen, "\r")
+    let events = screen.take_events()
+    assert events == [.SetLimit { archived: true, value: 5 }]
+    screen.failed(events[0], "disk is full")
+    assert settle(mut screen).contains("Not saved: disk is full")
+    let next = screen.settings.clone()
+    next.archived_limit = 5
+    screen.set_settings(next)
+    assert settle(mut screen).contains("● 5 · selected")
+}
+
+test "finished agents are archived only by the chosen row" {
+    let screen = start(managed())
+    let _ = shown(mut screen, .Agents)
+    let _ = tap(mut screen, "\r")
+    assert screen.take_events().is_empty()
+    let _ = shown(mut screen, .Agents)
+    let _ = tap(mut screen, "\t")
+    let _ = tap(mut screen, "\r")
+    assert screen.take_events() == [.ArchiveFinished] && screen.view is .Owner
+}
+
+test "an agent in the list opens everything that it was given" {
+    let screen = start(managed())
+    let _ = shown(mut screen, .Agents)
+    // Archive, DispatchDesk, Conductor.
+    for _ in 0..3 { let _ = tap(mut screen, "\t") }
+    assert tap(mut screen, "\r").contains("Prompt · Conductor\nLoading…")
+    assert screen.view == (.Prompt { agent: "Conductor" }) && screen.prompted_agent() == .Some("Conductor") && screen.due(0)
+    let long = "word ".repeat(100)
+    screen.set_prompts(.{ agent: "Conductor", instructions: "You manage.\n${long}END", turns: [
+        .{ at: 990.0, task: "T1", text: "Identity: Conductor\n\x1b[31mred", instructed: false },
+        .{ at: 900.0, task: "T1", text: "first", instructed: true },
+    ] })
+    let text = settle(mut screen)
+    assert text.contains("Latest message · 10s ago · T1 · without instructions\n  Identity: Conductor\n  \\u{1b}[31mred")
+    assert text.contains("Instructions (system prompt)\n  You manage.") && text.contains("END") && text.contains("Earlier message · 100s ago · T1\n  first")
+    let _ = tap(mut screen, "\x1b[27u")
+    assert screen.view == .Agents
+    open_view(mut screen, .Prompt { agent: "Express" })
+    assert !settle(mut screen).contains("Identity: Conductor")
+    screen.set_prompts(.{ agent: "Express" })
+    assert settle(mut screen).contains("has not started a turn")
+}

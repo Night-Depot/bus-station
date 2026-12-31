@@ -1,0 +1,73 @@
+/// The real terminal under the dashboard.
+namespace bus_station.dashboard
+
+/// How long a paste may stay silent before it ends without its marker.
+priv const PASTE_IDLE_NS: u64 = 1_000_000_000
+/// No line wrap, mouse with drags, bracketed paste, the kitty keys and no cursor.
+priv const MODES_ON: str = "\x1b[?7l\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[>1u\x1b[?25l"
+priv const MODES_OFF: str = "\x1b[0m\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?7h\x1b[<1u\x1b[?25h"
+
+pub struct Terminal {
+    decoder: bus_station.dashboard_keys.Decoder,
+    poll: std.sys.Poller,
+    mode: std.sys.TtyMode,
+    last_read: u64,
+}
+
+pub fn Terminal.open() -> Terminal needs { std.sys.Poll, std.sys.Tty, std.sys.Stdio } fails { std.sys.IoError } {
+    let mode = bus_station.operator_ui.set_raw()?
+    errdefer { bus_station.operator_ui.restore(mode) ?? () }
+    let poll = std.sys.Poll.open()?
+    errdefer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register(mut poll, 0, .{raw: 1}, std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.write_out("\x1b[?1049h$MODES_ON")?
+    Terminal { decoder: bus_station.dashboard_keys.Decoder.new(), poll: move poll, mode: move mode, last_read: 0 }
+}
+
+/// Input that is waiting now, for `Screen.input`.
+pub fn Terminal.read(mut terminal: Terminal) -> Vec<bus_station.dashboard_keys.Input>
+    needs { std.sys.Poll, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let out: Vec<bus_station.dashboard_keys.Input> = []
+    let ready: Vec<std.sys.PollEvent> = []
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let wait: u64 = if terminal.decoder.waiting() { bus_station.operator_ui.ESCAPE_WAIT_NS } else { 0 }
+        if std.sys.Poll.wait(mut terminal.poll, mut ready, .Some(wait))? == 0 {
+            if terminal.poll.was_interrupted() { return out }
+            if terminal.decoder.finish_escape() is .Some(key) {
+                out.push(.Key { key })
+            } else if out.is_empty() {
+                out.push(.Quiet)
+            }
+            if terminal.decoder.pasting() && std.sys.Clock.now() - terminal.last_read >= PASTE_IDLE_NS {
+                if terminal.decoder.finish_paste() is .Some(pasted) { out.push(pasted.clone()) }
+            }
+            return out
+        }
+        bytes.clear()
+        if std.sys.Stdio.read_in_max(mut bytes, 1024)? == 0 {
+            out.push(.Closed)
+            return out
+        }
+        terminal.last_read = std.sys.Clock.now()
+        out.append_move(terminal.decoder.read(bytes))
+        if !terminal.decoder.waiting() { return out }
+    }
+}
+
+/// Whether no key or paste is half read.
+pub fn Terminal.idle(terminal: Terminal) -> bool { terminal.decoder.idle() }
+
+/// Columns and rows; both are 0 when the terminal does not tell.
+pub fn Terminal.size(terminal: Terminal) -> (u64, u64) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(1)
+    defer { let _ = std.os.into_raw(move fd) }
+    let found = std.sys.Tty.winsize(fd) ?? std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 }
+    (found.cols.to_u64(), found.rows.to_u64())
+}
+
+pub fn Terminal.close(mut terminal: Terminal) needs { std.sys.Poll, std.sys.Tty, std.sys.Stdio } {
+    std.sys.Stdio.write_out("$MODES_OFF\x1b[?1049l") ?? ()
+    std.sys.Poll.close(mut terminal.poll) ?? ()
+    bus_station.operator_ui.restore(terminal.mode) ?? ()
+}

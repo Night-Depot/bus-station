@@ -1,0 +1,73 @@
+/// The readable part of one JSON event that Claude or Codex printed.
+namespace bus_station.session_log
+
+pub struct Described {
+    pub kind: str = "",
+    pub tool: str = "",
+    /// Empty when the event has no better text than its JSON.
+    pub text: str = "",
+}
+
+priv fn text_of(node: std.json.DocNode, key: str) -> str {
+    let .Some(value) = node.get(key) else { return "" }
+    value.as_str() ?? value.encode()
+}
+
+priv fn append(mut text: str, more: str) {
+    if text.is_empty() || more.is_empty() { text.push(more) } else { text.push("\n$more") }
+}
+
+/// The content blocks of a message or of a tool result.
+priv fn describe_blocks(content: std.json.DocNode, mut out: Described) {
+    if content.as_str() is .Some(text) { append(mut out.text, text) }
+    if !content.is_array() { return }
+    for i in 0..content.len() {
+        let .Some(block) = content.at(i) else { continue }
+        match text_of(block, "type") {
+            "text" => append(mut out.text, text_of(block, "text")),
+            "thinking" => append(mut out.text, "Thinking: ${text_of(block, "thinking")}"),
+            "tool_use" => {
+                out.tool = text_of(block, "name")
+                append(mut out.text, "${out.tool} ${text_of(block, "input")}")
+            },
+            "tool_result" => {
+                append(mut out.text, if text_of(block, "is_error") == "true" { "Tool error:" } else { "Tool result:" })
+                if block.get("content") is .Some(result) { describe_blocks(result, mut out) }
+            },
+            _ => (),
+        }
+    }
+}
+
+pub fn describe(line: str) -> Described {
+    let out = Described {}
+    if !line.starts_with("{") { return out }
+    let json = std.json.Doc.parse(line) catch { std.json.Bad { .. } => return out }
+    let root = json.root()
+    out.kind = text_of(root, "type")
+    // Claude
+    if root.get("message") is .Some(message) && message.get("content") is .Some(content) { describe_blocks(content, mut out) }
+    if out.kind == "result" { out.text = text_of(root, "result") }
+    // Codex
+    if root.get("item") is .Some(item) {
+        match text_of(item, "type") {
+            "agent_message" | "reasoning" => out.text = text_of(item, "text"),
+            "command_execution" => {
+                out.tool = "command"
+                out.text = "$$ ${text_of(item, "command")}"
+                append(mut out.text, text_of(item, "aggregated_output"))
+            },
+            "mcp_tool_call" => {
+                out.tool = text_of(item, "tool")
+                out.text = "${out.tool} ${text_of(item, "arguments")}"
+            },
+            "file_change" => {
+                out.tool = "file_change"
+                out.text = "Changed files ${text_of(item, "changes")}"
+            },
+            "error" => out.text = text_of(item, "message"),
+            _ => (),
+        }
+    }
+    out
+}

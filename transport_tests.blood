@@ -1,0 +1,12 @@
+namespace bus_station.transport
+
+test "transport accepts only actual loopback authorities without an origin" {
+    let native = Header { name: "Host", value: "localhost:6522" }
+    assert loopback_allowed([native.clone()], 6522)
+    assert loopback_allowed([Header { name: "HOST", value: "LOCALHOST:6522" }], 6522)
+    assert !loopback_allowed([native.clone()], 6523)
+    assert !loopback_allowed([], 6522)
+    assert !loopback_allowed([native.clone(), native.clone()], 6522)
+    assert !loopback_allowed([native, Header { name: "origin", value: "" }], 6522)
+    assert !loopback_allowed([Header { name: "Host", value: "foreign.test:6522" }], 6522)
+}

@@ -1,0 +1,122 @@
+namespace bus_station.session_log
+
+priv fn open_log() -> Log {
+    let log = Log.new()
+    log.open("s1", "/work", 9428, 1_800_000_000_000_000_000)
+    log
+}
+
+priv fn note(text: str) -> Entry { Entry { event: "message", agent: "Express", text: text.clone() } }
+
+priv fn field(line: str, key: str) -> str {
+    let json = std.json.Doc.parse(line) catch { std.json.Bad { .. } => return "not JSON" }
+    let .Some(value) = json.root().get(key) else { return "" }
+    value.as_str() ?? "not text"
+}
+
+test "a record is one JSON line of text fields" {
+    let log = open_log()
+    let text = "say \"hi\"\n\tback\\slash \x01 💡 Привіт"
+    log.add(1_800_000_000_123_456_789, .{ event: "message", agent: "Express", text: text.clone(), task: "T1", fields: [("seq", "7"), ("to", "")] })
+    let line = log.lines[0]
+    assert !line.contains("\n") && !line.contains("\"to\"")
+    assert field(line, "_msg") == text && field(line, "task") == "T1" && field(line, "seq") == "7"
+    assert field(line, "_time") == "2027-01-15T08:00:00.123456789Z"
+    assert field(line, "session") == "s1" && field(line, "project") == "/work" && field(line, "agent") == "Express"
+    // The clock may stand still or go back, the order stays.
+    log.add(1_800_000_000_123_456_789, note("next"))
+    assert field(log.lines[1], "_time") == "2027-01-15T08:00:00.12345679Z"
+}
+
+test "nothing is recorded without a session" {
+    let log = Log.new()
+    log.add(1, note("hello"))
+    assert log.is_empty()
+}
+
+test "long text is split between characters into numbered parts" {
+    assert split("aé💡b", 4) == ["aé", "💡", "b"]
+    let log = open_log()
+    let text = "é💡".repeat(PART_BYTES / 4)
+    log.add(1, note(text))
+    let joined = ""
+    for i in 0..log.lines.len() {
+        joined.push(field(log.lines[i], "_msg"))
+        assert field(log.lines[i], "part") == "${i + 1}" && field(log.lines[i], "parts") == "${log.lines.len()}"
+    }
+    assert log.lines.len() == 2 && joined == text
+    // The worst case for JSON stays below the store's limit.
+    log.add(2, .{ event: "output", agent: "Express", text: "\x01".repeat(PART_BYTES), raw: "\x02".repeat(PART_BYTES) })
+    assert log.lines.len() == 3 && log.lines[2].len() < 1_900_000
+}
+
+test "known tokens never reach a record" {
+    let prefix = "0123456789abcdef0123456789abcdef"
+    let approval = "3b241101-e2bb-4255-8caf-4136c566a962"
+    let log = open_log()
+    log.hide(prefix)
+    log.hide(approval)
+    log.add(1, .{ event: "output", agent: "Express", text: "id=$prefix-12, abc$approval", raw: "{\"url\":\"/approval/$approval\"}", fields: [("path", "$approval$prefix")] })
+    let line = log.lines[0]
+    assert !line.contains(prefix) && !line.contains(approval)
+    assert field(line, "_msg") == "id=[redacted]-12, abc[redacted]"
+    assert field(line, "raw") == "{\"url\":\"/approval/[redacted]\"}"
+    assert field(line, "path") == "[redacted][redacted]"
+    let other = "ffffffff-e2bb-4255-8caf-4136c566a962 é"
+    assert redact(other, log.secrets) == other
+}
+
+test "a full buffer drops the oldest records and counts them once" {
+    let log = open_log()
+    let text = "x".repeat(PART_BYTES)
+    let count = BUFFER_BYTES / PART_BYTES + 8
+    log.add(1, note("first"))
+    let batch = log.next_batch()
+    assert batch.contains("first")
+    for _ in 0..count { log.add(1, note(text)) }
+    assert log.bytes <= BUFFER_BYTES && log.dropped == count - log.lines.len() && log.dropped > 0
+    // What is on its way is never dropped, and it is sent again as it was.
+    assert log.next_batch() == batch
+    let kept = log.lines.len()
+    let missing = log.dropped
+    log.delivered(1)
+    assert log.lines.len() == kept + 1 && log.dropped == 0
+    assert field(log.lines[kept], "event") == "records_dropped" && field(log.lines[kept], "dropped") == "$missing"
+    let _ = log.next_batch()
+    log.delivered(1)
+    assert log.lines.len() < kept
+}
+
+test "a saved log goes on with every record that the store has not confirmed" {
+    let log = open_log()
+    log.hide("0123456789abcdef0123456789abcdef")
+    log.add(1, note("on its way"))
+    let batch = log.next_batch()
+    log.add(1, note("waits\nfor 0123456789abcdef0123456789abcdef"))
+    log.seen.leases.insert("a", .{ owner: "Express", generation: 1, expires: 2.5, held: true })
+    let text = std.json.encode(log.save())
+    assert !text.contains("on its way")
+    let copy = std.json.decode<Log>(text)?
+    assert std.json.encode(copy) == text && copy.is_empty()
+    copy.refill(log.waiting())
+    assert copy.waiting() == log.waiting() && copy.lines.len() == 2 && copy.lines[0] == batch
+    assert copy.bytes == copy.lines[0].len() + copy.lines[1].len() && !copy.lines[1].contains("0123456789abcdef")
+    // The order of times goes on too, although the clock stands still.
+    log.add(1, note("next"))
+    copy.add(1, note("next"))
+    assert copy.lines[2] == log.lines[1]
+}
+
+test "the link selects the session" {
+    assert open_log().link == "http://127.0.0.1:9428/select/vmui/#/?query=%7Bsession%3D%22s1%22%7D&g0.range_input=1d&g0.end_input=2027-01-16T08:00:00Z&g0.relative_time=none&limit=1000"
+}
+
+test "provider events have a readable text" {
+    let call = describe("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Look\"},{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}]}}")
+    assert call.kind == "assistant" && call.tool == "Bash" && call.text == "Look\nBash {\"command\":\"ls\"}"
+    let result = describe("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"is_error\":true,\"content\":[{\"type\":\"text\",\"text\":\"denied\"}]}]}}")
+    assert result.text == "Tool error:\ndenied"
+    let run = describe("{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"command\":\"ls\",\"aggregated_output\":\"a\"}}")
+    assert run.tool == "command" && run.text == "$$ ls\na"
+    assert describe("plain").text == "" && describe("{\"type\":\"system\"}").kind == "system"
+}

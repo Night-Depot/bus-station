@@ -1,0 +1,247 @@
+/// How `--watch` replaces the program of a running station. A new version first
+/// has to read the state and lose nothing of it. Then it takes the place of the
+/// old one in the same process, so the port, the terminal and the running agents
+/// stay. The state goes through pipes only and never to a file.
+namespace bus_station
+
+/// Hidden options of the program itself.
+pub const CHECK_STATE: str = "--check-station-state"
+pub const TAKE_OVER: str = "--take-over-station"
+
+priv const STATE_LIMIT: u64 = 1024 * 1024 * 1024
+priv const TAKE_OVER_NS: u64 = 30_000_000_000
+
+/// The operator window as the next version finds it.
+@derive(std.Json)
+struct Window {
+    screen: bus_station.dashboard.SavedScreen,
+    terminal: bus_station.dashboard.SavedTerminal,
+}
+
+@derive(std.Json)
+struct Handover {
+    options: StationOptions,
+    listener: i32,
+    integration: Option<i32>,
+    app: bus_station.protocol.SavedApp,
+    supervisor: Option<bus_station.protocol.SavedCoordinator>,
+    watcher: bus_station.watch_dev.SavedWatcher,
+    // Its waiting records follow the JSON.
+    log: bus_station.session_log.Log,
+    log_down: bool,
+    // None when only the public text is shown.
+    window: Option<Window>,
+}
+
+/// The state as text: one line of JSON, then the waiting log records as they
+/// are. There can be 32 MiB of them, too much to parse in a moment.
+priv fn state_text(state: Handover, waiting: str) -> str { "${std.json.encode(state)}\n$waiting" }
+
+priv fn split_state(text: str) -> (str, str) {
+    let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+    (text[0..end].clone(), text[std.num.min(end + 1, text.len())..text.len()].clone())
+}
+
+priv fn log_reports(mut log: bus_station.session_log.Log, mut watcher: bus_station.watch_dev.Watcher) needs { std.sys.Clock } {
+    for report in watcher.take_reports() {
+        log.add(std.sys.Clock.wall().ns, .{ event: "reload", agent: bus_station.session_log.STATION, text: report.text.clone(),
+            fields: [("stage", report.stage.clone()), ("version", "${report.version}")] })
+    }
+}
+
+/// Rebuild under --watch, and replace this program once a new version is ready
+/// and nothing would be cut off. Returns the status to show, or None when a
+/// signal asked to stop meanwhile.
+priv fn step_watcher(mut host: bus_station.transport.Host<bus_station.protocol.StationApp>, mut watcher: Option<bus_station.watch_dev.Watcher>,
+    mut sender: bus_station.session_log.Sender, supervisor: Option<bus_station.protocol.Coordinator>, integration: Option<std.os.DirFd>, listener: std.os.Fd,
+    signals: std.sys.SignalWatcher, options: StationOptions, window: Option<Window>, keys_idle: bool) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bus_station.carried.Children, std.sys.Net, std.sys.Signals } {
+    let .Some(active) = std.mem.take(mut watcher) else { return .Some("") }
+    active.tick()
+    log_reports(mut host.server.app.log, mut active)
+    let stopping = false
+    let status = active.status.clone()
+    let settled = if supervisor is .Some(running) { running.is_settled() } else { true }
+    let asking = host.application().has_prompts()
+    if active.is_ready() && asking {
+        status = "Station update is ready and waits for your permission decision"
+    }
+    // Clients are asked to leave only when nothing else is in the way.
+    let held = active.is_ready() && settled && keys_idle && !asking
+    host.server.closing = held
+    host.server.app.hold(held)
+    let now = held && host.application().is_idle() && host.is_idle(sender.sockets()) && sender.can_pause()
+    if now || active.wants_check() {
+        if now { sender.pause() }
+        let state = Handover {
+            options: options.clone(), listener: listener.borrow().raw_fd(),
+            integration: if integration is .Some(root) { .Some(root.raw_fd()) } else { .None },
+            app: host.application().save(),
+            supervisor: if supervisor is .Some(running) { .Some(running.save()) } else { .None },
+            watcher: active.save(), window: window.clone(),
+            log: host.application().log.save(), log_down: sender.down,
+        }
+        if now {
+            stopping = replace_program(mut active, state, host.application().log.waiting(), signals)
+        } else {
+            // The check before the replacement also gets the waiting records.
+            active.check(state_text(state, ""))
+        }
+        status = active.status.clone()
+        log_reports(mut host.server.app.log, mut active)
+    }
+    close_watcher(std.mem.replace(mut watcher, .Some(move active)))
+    if stopping { .None } else { .Some(move status) }
+}
+
+/// Returns only when the running version has to go on, or to stop: then true.
+priv fn replace_program(mut watcher: bus_station.watch_dev.Watcher, state: Handover, waiting: str, signals: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bus_station.carried.Children, std.sys.Signals } {
+    let successor = std.Option.get(watcher.prepare(state_text(state, waiting))) catch { NotFound {} => return false }
+    // The next program would never see a signal that arrived during the check.
+    if (std.sys.Signals.try_recv(signals) ?? .None).is_some() {
+        bus_station.carried.Child.abort(move successor)
+        return true
+    }
+    let carried = successor.describe()
+    let kept: Vec<i32> = [state.listener, carried.output]
+    if state.integration is .Some(fd) { kept.push(fd) }
+    if state.supervisor is .Some(running) { kept.append_move(running.outputs()) }
+    let reason = ""
+    try {
+        for fd in kept { bus_station.carried.keep(fd)? }
+        std.sys.exec_replace(watcher.program(), ["bus-station", TAKE_OVER.clone(), "${carried.pid}", "${carried.output}"], std.sys.Env.snapshot())?
+    } catch { std.os.Errno { code } => { reason = "it cannot replace the running version (error $code)" } }
+    for fd in kept { std.sys.close_on_exec(fd) ?? () }
+    bus_station.carried.Child.abort(move successor)
+    watcher.refuse(reason)
+    false
+}
+
+/// The first part of `old` that `new` does not hold, or an empty text.
+priv fn first_loss(old: std.json.Value, new: std.json.Value, name: str) -> str {
+    if old is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let found = match new {
+                .Object { keys: others, values: parts } if i < others.len() && others[i] == keys[i] => Option.Some(parts[i].clone()),
+                _ => (try new.get(keys[i])).ok(),
+            }
+            let .Some(part) = found else { return "$name.${keys[i]}" }
+            let lost = first_loss(values[i], part, "$name.${keys[i]}")
+            if !lost.is_empty() { return lost }
+        }
+        return ""
+    }
+    if old is .List { items } {
+        if new is .List { items: others } && items.len() == others.len() {
+            for i in 0..items.len() {
+                let lost = first_loss(items[i], others[i], name)
+                if !lost.is_empty() { return lost }
+            }
+            return ""
+        }
+        return name.clone()
+    }
+    if old == new { "" } else { name.clone() }
+}
+
+/// Why this version cannot go on with `text`, or an empty text. It restores all
+/// but the processes and draws once, so a crash also shows here.
+priv fn refusal_of(text: str) -> str needs { std.sys.Env, std.sys.Clock } {
+    try {
+        let (json, waiting) = split_state(text)
+        let state = std.json.decode<Handover>(json)?
+        let app = state.app.restore()?
+        let wall = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+        let again = state.clone()
+        again.app = app.save()
+        again.app.show_old_images(state.app)
+        app.log = state.log.clone()
+        app.log.refill(waiting)
+        again.log = app.log.save()
+        if app.log.waiting() != waiting { return "it would lose records of the session log" }
+        if state.window is .Some(window) {
+            let screen = open_screen(app, state.options, "127.0.0.1")
+            screen.restore(window.screen)
+            let shown = screen.save()
+            shown.show_old_image(window.screen)
+            again.window = .Some(Window { screen: move shown, terminal: window.terminal.clone() })
+            screen.load(std.json.encode(app.operator_snapshot(wall, std.u64.MAX)?), std.sys.Clock.now())
+            let _ = screen.draw(120, 40, std.sys.Clock.now())
+        } else {
+            let _ = app.snapshot(wall, RECENT)?
+        }
+        let lost = first_loss(std.json.Value.parse(json)?, std.json.Value.parse(std.json.encode(again))?, "state")
+        if lost.is_empty() { "" } else { "it would lose $lost" }
+    } catch {
+        std.json.Bad { field, expected, at, .. } => "it cannot read the state: ${field ?? "byte $at"} must be $expected",
+        mcp.Error { .. } => "it cannot open the MCP sessions again",
+        bus_station.store.Error { message } => "it cannot show the state: $message",
+    }
+}
+
+/// `--check-station-state`: read a state, say on one line whether this version
+/// can go on with it, and if so give it back on standard error, where a pipe of
+/// the station waits.
+fn check_station_state() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.sys.Stdio.read_all_bytes(STATE_LIMIT)?
+    let text = input.to_str() ?? ""
+    let refusal = refusal_of(text)
+    if !refusal.is_empty() {
+        std.sys.Stdio.write_out("$refusal\n")?
+        return 1
+    }
+    std.sys.Stdio.write_out("${bus_station.watch_dev.READY}\n")?
+    std.sys.Stdio.write_err_bytes(text)?
+    0
+}
+
+/// `--take-over-station PID FD`: go on as the station whose program this one
+/// just replaced. PID is the check that holds the state, FD the pipe from it.
+fn take_over_station(pid: i32, fd: i32)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bus_station.carried.Children, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Tty }
+    fails { CliError, std.sys.IoError, std.os.Errno, bus_station.store.Error, mcp.Error } {
+    // First of all, since a signal before this is lost.
+    default_signals()
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer { std.sys.SignalWatcher.close(move signals) ?? () }
+    let holder = bus_station.carried.Child.adopt(bus_station.carried.Carried { pid, output: fd })
+    let bytes = std.bytes.Bytes.new()
+    let read = try { while holder.read_within(mut bytes, TAKE_OVER_NS)? > 0 {} }
+    bus_station.carried.Child.abort(move holder)
+    read?
+    let (json, waiting) = split_state(bytes.to_str() ?? "")
+    let state = std.json.decode<Handover>(json) catch {
+        std.json.Bad { .. } => fail CliError { message: "the state of the station did not arrive" },
+    }
+    let options = state.options
+
+    let integration: Option<std.os.DirFd> = if state.integration is .Some(raw) { .Some(std.os.DirFd.from_raw(raw)) } else { .None }
+    defer { close_integration(move integration) }
+    let listener = std.os.from_raw(state.listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    std.sys.close_on_exec(state.listener)?
+    if state.integration is .Some(raw) { std.sys.close_on_exec(raw)? }
+    let host = bus_station.transport.Host.open(listener, state.app.restore()?)?
+    defer { host.close() }
+    let watcher: Option<bus_station.watch_dev.Watcher> = .Some(state.watcher.restore())
+    defer { close_watcher(move watcher) }
+    let supervisor: Option<bus_station.protocol.Coordinator> = if state.supervisor is .Some(running) { .Some(running.restore()) } else { .None }
+    defer { close_supervisor(move supervisor) }
+    let address = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    host.server.app.log = state.log.clone()
+    host.server.app.log.refill(waiting)
+    let sender = bus_station.session_log.Sender.new(log_port(), state.log_down)
+    defer { sender.finish(mut host.server.app.log) }
+    run_to_end(mut host, mut watcher, mut supervisor, mut sender, integration, signals, listener, address, options, state.window)?
+}
+
+/// The version before ignored these, as every signal watcher does, and that
+/// outlives the replacement. Children must not start with them ignored.
+priv fn default_signals() needs { std.sys.ProcSys } {
+    if std.os.target() is .MacOs {
+    let plain = std.os.DarwinSigaction { handler: std.os.SIG_DFL, mask: 0, flags: 0 }
+    let old = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+    for number in [1i32, 2, 15] { let _ = std.sys.ProcSys.darwin_sigaction(number, .Some(plain), mut old) ?? 0 }
+    }
+}

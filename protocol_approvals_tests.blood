@@ -1,0 +1,120 @@
+namespace bus_station.protocol
+
+priv const TOKEN: str = "8c0f5b0e-6b0a-4d0c-9a53-5a7f2f1f3c11"
+
+priv fn at(ms: u64) -> bus_station.transport.Time {
+    bus_station.transport.Time { wall_seconds: 100.0, monotonic_ms: ms }
+}
+
+priv fn peer(slot: u32) -> http.ConnId {
+    http.ConnId { slot, gen: 1 }
+}
+
+priv fn prompt_app() -> StationApp {
+    let app = StationApp.new("guide", "station", "session")
+    let _ = app.approvals.open_turn(TOKEN, "Conductor", .None)
+    app
+}
+
+priv fn post_prompt(mut app: StationApp, slot: u32, tool_use_id: str, ms: u64) -> bus_station.transport.Action {
+    bus_station.transport.App.dispatch(mut app, peer(slot), bus_station.transport.Request {
+        method: "POST", target: "/approval/$TOKEN",
+        headers: [
+            bus_station.transport.Header { name: "Accept", value: "application/json;q=1, Text/Event-Stream" },
+            bus_station.transport.Header { name: "Content-Type", value: "application/json; charset=utf-8" },
+        ],
+        body: "{\"jsonrpc\":\"2.0\",\"id\":$slot,\"method\":\"tools/call\",\"params\":{\"name\":\"permission_prompt\",\"arguments\":{\"tool_name\":\"Bash\",\"tool_use_id\":\"$tool_use_id\",\"input\":{\"command\":\"true\"}}}}",
+    }, at(ms))
+}
+
+test "approval prompts stream until the hour ends and are then denied" {
+    let app = prompt_app()
+    assert post_prompt(mut app, 1, "t1", 1000) is .Stream
+    assert bus_station.transport.App.tick(mut app, at(3600999)).is_empty()
+    let late = bus_station.transport.App.tick(mut app, at(3601000))
+    assert late.len() == 1
+    assert late[0].connection == peer(1)
+    assert late[0].close
+    assert late[0].data.contains("did not answer in time")
+    assert !app.approvals.decide(1, true, 3601001)
+    assert bus_station.transport.App.tick(mut app, at(3601001)).is_empty()
+}
+
+test "approval prompts leave with their connection only" {
+    let app = prompt_app()
+    assert post_prompt(mut app, 1, "t1", 1000) is .Stream
+    assert post_prompt(mut app, 2, "t2", 1000) is .Stream
+    bus_station.transport.App.disconnected(mut app, peer(1), at(2000))
+    let left = app.approvals.pending(2000)
+    assert left.len() == 1
+    assert left[0].id == 2
+    assert bus_station.transport.App.tick(mut app, at(2000)).is_empty()
+    assert app.approvals.decide(2, true, 2100)
+    let answered = bus_station.transport.App.tick(mut app, at(2100))
+    assert answered.len() == 1
+    assert answered[0].connection == peer(2)
+    assert answered[0].data.contains("updatedInput")
+    assert app.approvals.paused(TOKEN, 9000) == 1100
+    // A repeated tool call is answered at once.
+    assert post_prompt(mut app, 3, "t2", 2200) is .Reply(_)
+    assert app.prompts.is_empty()
+}
+
+priv fn post_hook(mut app: StationApp, slot: u32, body: str, method: str = "POST", content: str = "application/json", token: str = TOKEN) -> bus_station.transport.Action {
+    bus_station.transport.App.dispatch(mut app, peer(slot), bus_station.transport.Request {
+        method: method.clone(), target: "/approval/$token/codex",
+        headers: [bus_station.transport.Header { name: "Content-Type", value: content.clone() }], body: body.clone(),
+    }, at(1000))
+}
+
+priv fn hook_body(tool: str, extra: str = "") -> str {
+    "{\"session_id\":\"s\",\"cwd\":\"/work\",\"tool_name\":\"$tool\",\"tool_input\":{\"command\":\"true\",\"description\":\"why\"}$extra}"
+}
+
+test "the Codex hook waits for the operator and gets its own answer format" {
+    let app = prompt_app()
+    assert post_hook(mut app, 1, hook_body("Bash")) is .Stream
+    assert post_hook(mut app, 2, hook_body("apply_patch")) is .Stream
+    assert app.approvals.pending(1000)[0].display_lines() == ["command: true", "description: why", "cwd: /work"]
+    assert app.approvals.decide(1, true, 1100) && app.approvals.decide(2, false, 1100)
+    let answers = bus_station.transport.App.tick(mut app, at(1100))
+    assert answers.len() == 2 && answers[0].close && answers[1].close
+    assert answers[0].data == "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\"}}}"
+    assert answers[1].data.starts_with("{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"The operator declined")
+
+    assert post_hook(mut app, 3, hook_body("Bash")) is .Stream
+    bus_station.transport.App.disconnected(mut app, peer(3), at(1200))
+    assert app.pending_after(1200) == 0
+    // A closed turn denies what still waits, and so does the end of the hour.
+    assert post_hook(mut app, 4, hook_body("Bash")) is .Stream
+    let late = bus_station.transport.App.tick(mut app, at(3601000))
+    assert late.len() == 1 && late[0].data.contains("\"deny\"") && late[0].data.contains("did not answer in time")
+    assert post_hook(mut app, 5, hook_body("Bash")) is .Stream
+    app.close_approval_turn(TOKEN)
+    let closed = bus_station.transport.App.tick(mut app, at(1300))
+    assert closed.len() == 1 && closed[0].data.contains("\"deny\"")
+}
+
+priv fn StationApp.pending_after(mut app: StationApp, ms: u64) -> u64 { app.approvals.pending(ms).len() }
+
+test "the Codex hook route refuses what the operator cannot decide" {
+    let app = prompt_app()
+    let statuses: Vec<u16> = []
+    for action in [
+        post_hook(mut app, 1, hook_body("Bash"), "POST", "application/json", "unknown"),
+        post_hook(mut app, 1, "", "GET"),
+        post_hook(mut app, 1, hook_body("Bash"), "POST", "text/plain"),
+        post_hook(mut app, 1, "not json"),
+        post_hook(mut app, 1, "{\"tool_name\":\"Bash\",\"tool_input\":\"text\"}"),
+    ] {
+        if action is .Reply(answer) { statuses.push(answer.status) }
+    }
+    assert statuses == [404, 405, 415, 400, 400]
+    assert post_hook(mut app, 1, hook_body("request_permissions")) is .Reply(answer) &&
+        answer.body.starts_with("data: {") && answer.body.contains("\"deny\"") && answer.body.contains("whole turn")
+    assert app.pending_after(1000) == 0
+    // A repeated call is denied at once.
+    assert post_hook(mut app, 1, hook_body("Bash", ",\"tool_use_id\":\"t1\"")) is .Stream
+    assert post_hook(mut app, 2, hook_body("Bash", ",\"tool_use_id\":\"t1\"")) is .Reply(answer) && answer.body.contains("repeats an earlier")
+    assert app.pending_after(1000) == 1
+}

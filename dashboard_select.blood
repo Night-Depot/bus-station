@@ -1,0 +1,170 @@
+/// Selecting chat text with the mouse. The terminal gives its mouse to the
+/// dashboard, so the dashboard marks the text itself and copies it on release.
+namespace bus_station.dashboard
+
+/// Both ends are a body row and a cell in it, and both are included.
+priv struct Selection {
+    anchor: (u64, u64),
+    head: (u64, u64),
+    /// The button is still down.
+    held: bool = true,
+    /// Without a move it is a click, which opens `target` on release.
+    moved: bool = false,
+    target: Option<Target>,
+}
+
+/// The first and last selected row, and the cells of `row` from the first to
+/// before the second.
+priv fn Selection.rows(selection: Selection) -> (u64, u64) {
+    (std.num.min(selection.anchor.0, selection.head.0), std.num.max(selection.anchor.0, selection.head.0))
+}
+
+priv fn Selection.cells(selection: Selection, row: u64) -> (u64, u64) {
+    let back = selection.head.0 < selection.anchor.0
+        || (selection.head.0 == selection.anchor.0 && selection.head.1 < selection.anchor.1)
+    let (start, end) = if back { (selection.head, selection.anchor) } else { (selection.anchor, selection.head) }
+    (if row == start.0 { start.1 } else { 0 }, if row == end.0 { end.1 + 1 } else { std.u64.MAX })
+}
+
+/// The bytes of `row` under these cells, whole characters only and without the margin.
+priv fn selected_bytes(row: Row, cells: (u64, u64)) -> (u64, u64) {
+    let start = row.text.len()
+    let end: u64 = 0
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < row.text.len() && used < cells.1 {
+        let next = std.text.next_grapheme(row.text, at)
+        used += std.text.grapheme_width(row.text[at..next])
+        if used > cells.0 && at >= row.margin {
+            start = std.num.min(start, at)
+            end = next
+        }
+        at = next
+    }
+    (start, std.num.max(start, end))
+}
+
+/// The part of a row between two bytes, in its colours.
+priv fn row_part(row: Row, start: u64, end: u64) -> Row {
+    let part = Row { text: row.text[start..end].clone() }
+    let from: u64 = 0
+    for span in row.spans {
+        if span.end > start && from < end { part.spans.push(Span { end: std.num.min(span.end, end) - start, tone: span.tone }) }
+        from = span.end
+    }
+    part
+}
+
+/// A body row as terminal output, with its selected part in reverse.
+priv fn paint_selected(screen: Screen, at: u64, focused: bool) -> str {
+    let row = screen.body[at]
+    let .Some(selection) = screen.selection else { return paint(row, screen.color, focused) }
+    let (first, last) = selection.rows()
+    if !selection.moved || at < first || at > last { return paint(row, screen.color, focused) }
+    let (start, end) = selected_bytes(row, selection.cells(at))
+    if start == end { return paint(row, screen.color, focused) }
+    let before = paint(row_part(row, 0, start), screen.color, focused)
+    let marked = paint(row_part(row, start, end), screen.color, true)
+    "$before$marked${paint(row_part(row, end, row.text.len()), screen.color, focused)}"
+}
+
+/// The selected text as it was written: lines that only the window broke are
+/// joined again, and the chat's margin is left out.
+priv fn selected_text(screen: Screen) -> str {
+    let text = ""
+    let .Some(selection) = screen.selection else { return text }
+    let (first, last) = selection.rows()
+    for at in first..std.num.min(last + 1, screen.body.len()) {
+        let row = screen.body[at]
+        if at > first { text.push(row.joint ?? "\n") }
+        let (start, end) = selected_bytes(row, selection.cells(at))
+        text.push(row.text[start..end])
+    }
+    text
+}
+
+/// The rows under the selection. When a new frame changes them, it is over.
+priv fn selected_rows(screen: Screen) -> Vec<str> {
+    let rows: Vec<str> = []
+    let .Some(selection) = screen.selection else { return rows }
+    if !in_chat(screen) { return rows }
+    let (first, last) = selection.rows()
+    for at in first..std.num.min(last + 1, screen.body.len()) { rows.push(screen.body[at].text.clone()) }
+    rows
+}
+
+/// The body row and cell under the mouse, or the nearest ones.
+priv fn point(screen: Screen, x: u64, y: u64) -> (u64, u64) {
+    let left = if screen.side > 0 { screen.side + 3 } else { 0 }
+    let line = std.num.min(std.num.max(y, screen.head) - screen.head, std.num.max<u64>(screen.page, 1) - 1)
+    let last = screen.body.len() - 1
+    if screen.offset + line > last { return (last, screen.width) }
+    (screen.offset + line, std.num.max(x, left) - left)
+}
+
+/// Start at a pressed button. False where there is no chat text, or on an
+/// answer or a decision, which `click` guards.
+priv fn select_from(mut screen: Screen, x: u64, y: u64) -> bool {
+    screen.selection = .None
+    let left = if screen.side > 0 { screen.side + 3 } else { 0 }
+    if !in_chat(screen) || screen.body.is_empty() || x < left || y < screen.head || y >= screen.head + screen.page { return false }
+    let target = row_target(screen.body, screen.offset + y - screen.head)
+    if target is .Some(found) && binding(found) { return false }
+    let at = point(screen, x, y)
+    screen.dropped = false
+    screen.selection = .Some(Selection { anchor: at, head: at, target: if screen.moved { .None } else { target } })
+    true
+}
+
+priv fn select_to(mut screen: Screen, x: u64, y: u64) {
+    let .Some(selection) = screen.selection.clone() else { return }
+    if !selection.held || screen.body.is_empty() { return }
+    selection.head = point(screen, x, y)
+    if selection.head != selection.anchor { selection.moved = true }
+    screen.selection = .Some(selection)
+}
+
+/// Move the mouse with the button down. Past the edge of the chat it scrolls.
+priv fn drag(mut screen: Screen, x: u64, y: u64) {
+    if screen.selection is .Some(selection) && selection.held {
+        let at = screen.offset
+        if y < screen.head { scroll(mut screen, at - std.num.min<u64>(at, 1)) }
+        if y >= screen.head + screen.page { scroll(mut screen, at + 1) }
+    }
+    select_to(mut screen, x, y)
+}
+
+priv fn release(mut screen: Screen, x: u64, y: u64) {
+    select_to(mut screen, x, y)
+    let .Some(selection) = screen.selection.clone() else { return }
+    if !selection.held { return }
+    if !selection.moved {
+        screen.selection = .None
+        if selection.target is .Some(target) { activate(mut screen, target) }
+        return
+    }
+    selection.held = false
+    screen.selection = .Some(selection)
+    copy_selected(mut screen)
+}
+
+priv fn copy_selected(mut screen: Screen) {
+    let text = selected_text(screen)
+    if text.trim().is_empty() {
+        screen.selection = .None
+    } else {
+        screen.events.push(.Copy { text })
+    }
+}
+
+/// Whether the selection used up this key: Ctrl+C or Command+C copies again
+/// instead of closing the station, and Esc keeps the draft.
+priv fn selection_key(mut screen: Screen, key: bus_station.dashboard_keys.Key) -> bool {
+    let .Some(selection) = screen.selection.clone() else { return false }
+    if !selection.held && (key.ctrl || key.command) && key.code == .Char(99) {
+        copy_selected(mut screen)
+        return true
+    }
+    screen.selection = .None
+    selection.moved && key.code is .Esc
+}

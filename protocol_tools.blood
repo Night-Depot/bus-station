@@ -1,0 +1,348 @@
+namespace bus_station.protocol
+
+@derive(std.Json)
+priv struct PostArgs {
+    request_id: str,
+    body: str,
+    task_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct PrivateArgs {
+    peer: str,
+    request_id: str,
+    body: str,
+    task_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ReadArgs {
+    peer: Option<str> = .None,
+    limit: u64 = 100,
+}
+
+@derive(std.Json)
+priv struct WaitArgs {
+    peer: Option<str> = .None,
+    limit: u64 = 100,
+    timeout_ms: u64 = 10000,
+}
+
+@derive(std.Json)
+priv struct WaitResult {
+    cursor: u64,
+    next_cursor: u64,
+    messages: Vec<bus_station.store.Message>,
+    timed_out: bool,
+}
+
+@derive(std.Json)
+priv struct AckArgs {
+    seq: u64,
+    peer: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct NoticeArgs {
+    session: str,
+    peer: Option<str> = .None,
+    replay: bool,
+}
+
+@derive(std.Json)
+priv struct ResponsibilityArgs {
+    scope: str,
+    task_id: str,
+}
+
+@derive(std.Json)
+priv struct ClaimArgs {
+    task_id: str,
+    assignment_seq: u64,
+}
+
+@derive(std.Json)
+priv struct ReturnArgs {
+    task_id: str,
+    assignment_seq: u64,
+    reason: str,
+}
+
+@derive(std.Json)
+priv struct StatusArgs {
+    status: str,
+}
+
+@derive(std.Json)
+priv struct ForwardArgs {
+    seq: u64,
+    target: str,
+    related_task: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct AskArgs {
+    request_id: str,
+    task_id: str,
+    question: str,
+    choices: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct ReviewArgs {
+    task_id: str,
+    kind: Option<str> = .None,
+    title: str,
+    revision: str,
+    preview: str,
+}
+
+@derive(std.Json)
+priv struct ReviewStatusArgs {
+    id: str,
+}
+
+@derive(std.Json)
+priv struct ReserveArgs {
+    path: str,
+    ttl: u64 = 300,
+}
+
+@derive(std.Json)
+priv struct ReserveBatchArgs {
+    paths: Vec<str>,
+    ttl: u64 = 300,
+}
+
+@derive(std.Json)
+priv struct RenewArgs {
+    path: str,
+    generation: u64,
+    ttl: u64 = 300,
+}
+
+@derive(std.Json)
+priv struct RenewBatchArgs {
+    locks: Vec<bus_station.store.Lock>,
+    ttl: u64 = 300,
+}
+
+@derive(std.Json)
+priv struct ReleaseBatchArgs {
+    locks: Vec<bus_station.store.Lock>,
+}
+
+@derive(std.Json)
+priv struct Leases {
+    leases: Vec<bus_station.store.Lease>,
+}
+
+@derive(std.Json)
+priv struct ResultValue<T> {
+    result: T,
+}
+
+@derive(std.Json)
+priv struct Released {
+    released: u64,
+}
+
+priv fn tool(name: str, description: str, properties: str = "", required: str = "") -> mcp.Tool fails { mcp.Error } {
+    let schema = "{\"type\":\"object\",\"properties\":{$properties},\"required\":[$required]}"
+    mcp.Tool.new(name.clone(), description.clone(), mcp.Schema.parse(schema)?)
+}
+
+priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        tool("ask_operator", "Ask the operator one concise product question for your assigned task with 2–5 distinct clickable answer choices. Use the same request_id on retry. A choice is a text decision only, never a tool/command permission.",
+            "\"choices\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"question\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"}",
+            "\"request_id\",\"task_id\",\"question\",\"choices\"")?,
+        tool("request_review", "Ask the human operator to review an explicitly versioned artifact for your assigned task. Non-executing inline preview; not permission to run commands. Keep title stable across revisions. Managed Managers must use kind=manager_spec for the task specification; normal artifact reviews never unlock implementation.",
+            "\"kind\":{\"description\":\"Use manager_spec for the mandatory managed-Manager specification.\",\"type\":[\"string\",\"null\"],\"enum\":[\"artifact\",\"manager_spec\",null]},\"preview\":{\"description\":\"Inline text/Markdown or a literal location label. No automatic file reads.\",\"type\":\"string\"},\"revision\":{\"description\":\"Exact immutable artifact version, such as a commit or draft revision.\",\"type\":\"string\"},\"task_id\":{\"type\":\"string\"},\"title\":{\"description\":\"Keep this title stable across revisions of the same artifact.\",\"type\":\"string\"}",
+            "\"task_id\",\"title\",\"revision\",\"preview\"")?,
+        tool("review_status", "Retrieve the current authoritative status of your artifact review. Verify review notices here; approval applies only to the listed revision, not runtime actions.",
+            "\"id\":{\"type\":\"string\"}",
+            "\"id\"")?,
+        tool("broadcast", "Append global message visible to every agent. Retry with same request ID.",
+            "\"body\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"},\"task_id\":{\"type\":[\"string\",\"null\"]}",
+            "\"request_id\",\"body\"")?,
+        tool("send_private", "Append to an authorized pair: orchestrators, parent/child, a Manager and any agent, or Dispatcher.",
+            "\"body\":{\"type\":\"string\"},\"peer\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"},\"task_id\":{\"type\":[\"string\",\"null\"]}",
+            "\"peer\",\"request_id\",\"body\"")?,
+        tool("read_messages", "Read from your durable cursor. Omit peer for global; use peer for private.",
+            "\"limit\":{\"default\":100,\"type\":\"integer\"},\"peer\":{\"type\":[\"string\",\"null\"]}")?,
+        tool("wait_messages", "Wait at most timeout_ms (0–30000) for unread messages without acknowledging them. Omit peer for global.",
+            "\"limit\":{\"default\":100,\"type\":\"integer\"},\"peer\":{\"type\":[\"string\",\"null\"]},\"timeout_ms\":{\"default\":10000,\"minimum\":0,\"type\":\"integer\"}")?,
+        tool("search_messages", "Search visible message history by literal text, exact sender or task_id, optionally authorized private peer. Descending seq with before_seq. Does not ACK.",
+            "\"before_seq\":{\"type\":[\"integer\",\"null\"]},\"limit\":{\"default\":25,\"type\":\"integer\"},\"peer\":{\"type\":[\"string\",\"null\"]},\"query\":{\"type\":[\"string\",\"null\"]},\"sender\":{\"type\":[\"string\",\"null\"]},\"task_id\":{\"type\":[\"string\",\"null\"]}")?,
+        tool("ack_messages", "Advance your own channel cursor after processing a batch.",
+            "\"peer\":{\"type\":[\"string\",\"null\"]},\"seq\":{\"type\":\"integer\"}",
+            "\"seq\"")?,
+        tool("hook_notice", "Return only unread notification metadata for an opt-in client hook; never ACK or return peer bodies.",
+            "\"peer\":{\"type\":[\"string\",\"null\"]},\"replay\":{\"type\":\"boolean\"},\"session\":{\"type\":\"string\"}",
+            "\"session\",\"replay\"")?,
+        tool("heartbeat", "Record agent activity and return current presence; does not renew file reservations.")?,
+        tool("list_agents", "List registered identities, MCP heartbeat status and recent agent activity; not proof of agent computation.")?,
+        tool("list_responsibilities", "List compact responsibility directory: identities, roles, scopes, parents, task IDs and states. No message history.")?,
+        tool("set_responsibility", "Declare your current bounded responsibility and task ID, one short line.",
+            "\"scope\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"}",
+            "\"scope\",\"task_id\"")?,
+        tool("spawn_agent", "Spawn an authorized child in opt-in managed mode. Dispatcher may spawn manager/orchestrator; manager orchestrator; orchestrator worker. Worker cannot spawn. Managed Managers must supply spec_review_id and spec_revision for the current operator-approved specification.",
+            "\"body\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"spec_review_id\":{\"description\":\"Required for a managed Manager: exact operator-approved manager spec review ID.\",\"type\":[\"string\",\"null\"]},\"spec_revision\":{\"description\":\"Required with spec_review_id: exact immutable operator-approved revision.\",\"type\":[\"string\",\"null\"]},\"task_id\":{\"type\":\"string\"},\"worker_model\":{\"description\":\"Optional catalog entry, claude:<id> or codex:<id>, for an orchestrator spawning a worker.\",\"type\":[\"string\",\"null\"]}",
+            "\"role\",\"scope\",\"task_id\",\"body\"")?,
+        tool("claim_task", "Claim your current root assignment before working. Supply original task_id and exact delivery seq. Claimed tasks cannot be automatically returned.",
+            "\"assignment_seq\":{\"type\":\"integer\"},\"task_id\":{\"type\":\"string\"}",
+            "\"task_id\",\"assignment_seq\"")?,
+        tool("return_task", "REROUTE an unstarted root assignment: only its current owner, exact task_id and delivery seq. Stop work immediately; never call after claiming, editing or delegating.",
+            "\"assignment_seq\":{\"type\":\"integer\"},\"reason\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"}",
+            "\"task_id\",\"assignment_seq\",\"reason\"")?,
+        tool("set_task_status", "Declare your own current task state: done, blocked or idle. A root owner must first send DONE | to its dispatcher. Never change another agent's state.",
+            "\"status\":{\"type\":\"string\"}",
+            "\"status\"")?,
+        tool("forward_message", "Dispatcher only: forward the exact source private message to an authorized target, preserving original task ID.",
+            "\"related_task\":{\"type\":[\"string\",\"null\"]},\"seq\":{\"type\":\"integer\"},\"target\":{\"type\":\"string\"}",
+            "\"seq\",\"target\"")?,
+        tool("reserve_file", "Reserve a workspace-relative file. One live owner at a time.",
+            "\"path\":{\"type\":\"string\"},\"ttl\":{\"default\":300,\"type\":\"integer\"}",
+            "\"path\"")?,
+        tool("reserve_files", "Atomically reserve 1–100 distinct relative file paths. All succeed or no lease changes.",
+            "\"paths\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"ttl\":{\"default\":300,\"type\":\"integer\"}",
+            "\"paths\"")?,
+        tool("renew_file", "Extend your current live generation.",
+            "\"generation\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"ttl\":{\"default\":300,\"type\":\"integer\"}",
+            "\"path\",\"generation\"")?,
+        tool("renew_files", "Atomically renew the current generations of every supplied lease, or none.",
+            "\"locks\":{\"items\":{\"properties\":{\"generation\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"generation\"],\"type\":\"object\"},\"type\":\"array\"},\"ttl\":{\"default\":300,\"type\":\"integer\"}",
+            "\"locks\"")?,
+        tool("release_file", "Release your current live generation.",
+            "\"generation\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}",
+            "\"path\",\"generation\"")?,
+        tool("release_files", "Atomically release every supplied current generation, or none.",
+            "\"locks\":{\"items\":{\"properties\":{\"generation\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}},\"required\":[\"path\",\"generation\"],\"type\":\"object\"},\"type\":\"array\"}",
+            "\"locks\"")?,
+        tool("list_reservations", "List currently live file reservations.")?,
+        tool("apply_file", "Optional: replace one existing UTF-8 file in a dedicated integration checkout; disabled unless server started with --integration-root; verify generation and base digest.",
+            "\"base_sha256\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"generation\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}",
+            "\"path\",\"generation\",\"base_sha256\",\"content\"")?,
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}
+
+priv fn wait_result(move page: bus_station.store.ReadPage, timed_out: bool) -> WaitResult {
+    let bus_station.store.ReadPage { cursor, next_cursor, messages } = page
+    WaitResult { cursor, next_cursor, messages: move messages, timed_out }
+}
+
+priv fn ensure_public_request(id: str) fails { bus_station.store.Error } {
+    for prefix in ["dialogue-", "followup-", "task-status-", "relayed-status-", "permission-retry-", "operator-broadcast-"] {
+        if id.starts_with(prefix) {
+            fail bus_station.store.Error { message: "request ID uses a reserved station prefix" }
+        }
+    }
+}
+
+/// Request handlers have no random source. One submitter can use a revision of
+/// a title only once per task, so these name the review. The store wants the
+/// form of a version 4 UUID.
+priv fn review_id(agent: str, args: ReviewArgs) -> str {
+    let key: Vec<str> = [agent.clone(), args.task_id.clone(), args.title.clone(), args.revision.clone()]
+    let hex = digest(std.json.encode(key))
+    "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}"
+}
+
+priv fn invoke(mut station: bus_station.store.Station, agent: str, call: mcp.Tool.Call, now: f64) -> mcp.Tool.Result
+    fails { std.json.Bad, bus_station.store.Error, mcp.Error } {
+    match call.name {
+        "ask_operator" => {
+            let args = call.decode<AskArgs>()?
+            mcp.Tool.Result.structured(bus_station.store.ask_operator(mut station, agent, args.task_id, args.request_id, args.question, args.choices, now)?)?
+        },
+        "request_review" => {
+            let args = call.decode<ReviewArgs>()?
+            let kind = args.kind ?? "artifact"
+            if kind != "artifact" && kind != "manager_spec" { refuse("kind must be artifact or manager_spec")? }
+            mcp.Tool.Result.structured(bus_station.store.request_review(mut station, agent, args.task_id, args.title, args.revision,
+                args.preview, review_id(agent, args), now, kind == "manager_spec")?)?
+        },
+        "review_status" => mcp.Tool.Result.structured(bus_station.store.review_status(station, agent, call.decode<ReviewStatusArgs>()?.id)?)?,
+        "broadcast" => {
+            let args = call.decode<PostArgs>()?
+            ensure_public_request(args.request_id)?
+            mcp.Tool.Result.structured(bus_station.store.publish(mut station, agent, args.request_id, args.body, .None, args.task_id, now)?)?
+        },
+        "send_private" => {
+            let args = call.decode<PrivateArgs>()?
+            ensure_public_request(args.request_id)?
+            mcp.Tool.Result.structured(bus_station.store.publish(mut station, agent, args.request_id, args.body, .Some(args.peer.clone()), args.task_id, now)?)?
+        },
+        "read_messages" => {
+            let args = call.decode<ReadArgs>()?
+            mcp.Tool.Result.structured(bus_station.store.read(station, agent, args.peer, args.limit)?)?
+        },
+        "search_messages" => mcp.Tool.Result.structured(bus_station.store.search(station, agent, call.decode<bus_station.store.Search>()?)?)?,
+        "ack_messages" => {
+            let args = call.decode<AckArgs>()?
+            let seq = bus_station.store.ack(mut station, agent, args.seq, args.peer)?
+            mcp.Tool.Result.structured(ResultValue { result: seq })?
+        },
+        "hook_notice" => {
+            let args = call.decode<NoticeArgs>()?
+            mcp.Tool.Result.structured(bus_station.store.hook_notice(mut station, agent, args.session, args.peer, args.replay)?)?
+        },
+        "heartbeat" => mcp.Tool.Result.structured(bus_station.store.heartbeat(mut station, agent, now)?)?,
+        "list_agents" => mcp.Tool.Result.structured(ResultValue { result: bus_station.store.agents(station, now) })?,
+        "list_responsibilities" => mcp.Tool.Result.structured(ResultValue { result:
+            bus_station.store.responsibility_directory(station, now) })?,
+        "set_responsibility" => {
+            let args = call.decode<ResponsibilityArgs>()?
+            mcp.Tool.Result.structured(bus_station.store.set_responsibility(mut station, agent, args.scope, args.task_id)?)?
+        },
+        "claim_task" => {
+            let args = call.decode<ClaimArgs>()?
+            mcp.Tool.Result.structured(bus_station.store.claim_task(mut station, agent, args.task_id, args.assignment_seq)?)?
+        },
+        "return_task" => {
+            let args = call.decode<ReturnArgs>()?
+            mcp.Tool.Result.structured(bus_station.store.return_task(mut station, agent, args.task_id, args.assignment_seq, args.reason, now)?)?
+        },
+        "set_task_status" => {
+            let args = call.decode<StatusArgs>()?
+            mcp.Tool.Result.structured(bus_station.store.declare_status(mut station, agent, args.status)?)?
+        },
+        "forward_message" => {
+            let args = call.decode<ForwardArgs>()?
+            mcp.Tool.Result.structured(bus_station.store.forward_private(mut station, agent, args.seq, args.target, args.related_task, now)?)?
+        },
+        "reserve_file" => {
+            let args = call.decode<ReserveArgs>()?
+            let leases = bus_station.store.reserve_many(mut station, agent, [args.path.clone()], args.ttl, now)?
+            mcp.Tool.Result.structured(leases[0])?
+        },
+        "reserve_files" => {
+            let args = call.decode<ReserveBatchArgs>()?
+            mcp.Tool.Result.structured(Leases { leases: bus_station.store.reserve_many(mut station, agent, args.paths, args.ttl, now)? })?
+        },
+        "renew_file" => {
+            let args = call.decode<RenewArgs>()?
+            let locks: Vec<bus_station.store.Lock> = [bus_station.store.Lock { path: args.path.clone(), generation: args.generation }]
+            let leases = bus_station.store.renew_many(mut station, agent, locks, args.ttl, now)?
+            mcp.Tool.Result.structured(leases[0])?
+        },
+        "renew_files" => {
+            let args = call.decode<RenewBatchArgs>()?
+            mcp.Tool.Result.structured(Leases { leases: bus_station.store.renew_many(mut station, agent, args.locks, args.ttl, now)? })?
+        },
+        "release_file" => {
+            let args = call.decode<bus_station.store.Lock>()?
+            let _ = bus_station.store.release_many(mut station, agent, [args.clone()], now)?
+            mcp.Tool.Result.structured(ResultValue { result: true })?
+        },
+        "release_files" => {
+            let args = call.decode<ReleaseBatchArgs>()?
+            mcp.Tool.Result.structured(Released { released: bus_station.store.release_many(mut station, agent, args.locks, now)? })?
+        },
+        "list_reservations" => mcp.Tool.Result.structured(ResultValue { result: bus_station.store.reservations(station, now) })?,
+        "apply_file" => mcp.Tool.Result.error("integration gate disabled"),
+        _ => mcp.Tool.Result.error("unknown station tool"),
+    }
+}

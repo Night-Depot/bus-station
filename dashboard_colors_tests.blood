@@ -1,0 +1,19 @@
+namespace bus_station.dashboard
+
+test "every painted row starts from the base colours and ends with a reset" {
+    let plain_row = single("text", 80, .None, .None)
+    assert paint(plain_row, true, false) == "${BASE}text\x1b[0m"
+    assert paint(plain_row, true, true) == "$BASE\x1b[7mtext\x1b[0m"
+    let row = styled([part("a", .Some(.Red)), part("b", .None)], 80, .None)
+    assert paint(row, true, false) == "$BASE\x1b[38;2;255;127;134ma${BASE}b\x1b[0m"
+}
+
+test "no colour code sets a background" {
+    assert !BASE.contains("48;")
+}
+
+test "without colour only the focus is marked" {
+    let row = single("text", 80, .None, .Some(.Red))
+    assert paint(row, false, false) == "text"
+    assert paint(row, false, true) == "\x1b[7mtext\x1b[0m"
+}

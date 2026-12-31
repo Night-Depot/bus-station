@@ -1,0 +1,80 @@
+namespace bus_station.protocol
+
+/// The events recorded since the last call, with their texts.
+priv fn recorded(mut app: StationApp) -> Vec<str> needs { std.sys.Clock } {
+    app.observe()
+    let rows: Vec<str> = []
+    if app.log.is_empty() { return rows }
+    for line in app.log.next_batch().lines() {
+        let row = std.json.Value.parse(line) ?? .Null
+        rows.push("${(row.get("event") ?? .Null).as_str() ?? ""} ${(row.get("agent") ?? .Null).as_str() ?? ""}: ${(row.get("_msg") ?? .Null).as_str() ?? ""}")
+    }
+    app.log.delivered(1)
+    rows
+}
+
+test "one look records what changed since the last one" {
+    provide { std.sys.Host } {
+        let app = StationApp.new("", "station", "prefix")
+        app.start_log("s1", "/work", 1, "127.0.0.1:1", false)
+        let now = wall_ns().to_f64() / 1_000_000_000.0
+        bus_station.store.register(mut app.station, "Express", "orchestrator", now)?
+        bus_station.store.register(mut app.station, "Coach", "orchestrator", now)?
+        let _ = bus_station.store.publish(mut app.station, "Express", "r1", "to all", .None, .None, now)?
+        let _ = bus_station.store.publish(mut app.station, "Express", "r2", "to one", .Some("Coach"), .None, now)?
+        let lease = bus_station.store.reserve_many(mut app.station, "Express", ["a.txt"], 60, now)?
+        assert recorded(mut app) == ["station_start station: Station started on http://127.0.0.1:1 for /work", "message Express: to all", "message Express: to one",
+            "agent_start Coach: Coach joined as orchestrator", "agent_start Express: Express joined as orchestrator", "file_reserved Express: a.txt reserved by Express"]
+        assert recorded(mut app).is_empty()
+
+        let lock = bus_station.store.Lock { path: "a.txt", generation: lease[0].generation }
+        let _ = bus_station.store.renew_many(mut app.station, "Express", [lock.clone()], 90, now)?
+        assert recorded(mut app) == ["file_renewed Express: a.txt renewed by Express"]
+        // Released and taken by somebody else between two looks.
+        let _ = bus_station.store.release_many(mut app.station, "Express", [lock.clone()], now)?
+        let _ = bus_station.store.reserve_many(mut app.station, "Coach", ["a.txt"], 1, now - 5.0)?
+        assert recorded(mut app) == ["file_released Express: a.txt released by Express", "file_reserved Coach: a.txt reserved by Coach", "file_expired Coach: a.txt expired by Coach"]
+        assert recorded(mut app).is_empty()
+        app.end_log("")
+        assert recorded(mut app) == ["agent_exit Coach: Coach left as the station stopped", "agent_exit Express: Express left as the station stopped", "station_stop station: Station stopped"]
+    }
+}
+
+test "a permission card is recorded with its request and its end" {
+    provide { std.sys.Host } {
+        let app = StationApp.new("", "station", "prefix")
+        app.start_log("s1", "/work", 1, "127.0.0.1:1", true)
+        let token = app.open_approval_turn("Express", .Some("T1"))?
+        let input = std.json.Value.parse("{\"command\":\"make $token\"}")?
+        for call in ["one", "two", "three"] {
+            let _ = app.approvals.ask(token, .{ tool_use_id: .Some(call.clone()) }, "Bash", input, monotonic_ms())
+        }
+        let _ = recorded(mut app)
+        assert app.decide_approval(1, true) && app.decide_approval(2, false)
+        app.close_approval_turn(token)
+        assert recorded(mut app) == ["permission_decision Express: Bash request 1 was allowed", "permission_decision Express: Bash request 2 was denied",
+            "permission_decision Express: Bash request 3 was closed"]
+        let _ = app.open_approval_turn("Express", .None)?
+        assert recorded(mut app).is_empty()
+    }
+}
+
+test "the operator can read the latest prompts of an agent, and the public view cannot" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let config = bus_station.managed_provider.Config {
+            provider: .Claude, executable: "/usr/bin/true", root: "/", model: "haiku", port: 1,
+            agent: "Express", instructions: "policy-text", role: "worker", session: "first",
+        }
+        for i in 0..7 {
+            config.probe = i == 6
+            let turn = start_turn(mut app, config, "Express", .Some("T1"), "prompt-$i")?
+            bus_station.managed_provider.Turn.abort(move turn)
+        }
+        let given = app.operator_prompts("Express")
+        assert given.instructions == "policy-text" && given.turns.len() == 5
+        assert given.turns[0].text == "prompt-6" && !given.turns[0].instructed && given.turns[1].instructed
+        assert app.operator_prompts("Other").turns.is_empty()
+        assert !std.json.encode(app.snapshot(1.0, 10)?).contains("prompt-")
+    }
+}

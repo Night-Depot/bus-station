@@ -1,0 +1,91 @@
+/// What the operator would miss if `--watch` replaced the program without it:
+/// where they are, what they typed and what they attached it to.
+namespace bus_station.dashboard
+
+@derive(std.Json)
+priv struct SavedNote {
+    view: View,
+    draft: Draft,
+}
+
+@derive(std.Json)
+pub struct SavedScreen {
+    priv view: View,
+    priv history: Vec<Place>,
+    priv expanded: Vec<u64>,
+    priv offset: u64,
+    priv follow: bool,
+    priv draft: Draft,
+    priv image: str = "",
+    priv images: Vec<str> = [],
+    priv chat_draft: Draft,
+    priv notes: Vec<SavedNote>,
+    priv task: Option<str>,
+    priv question: Option<u64>,
+    priv error: str,
+    priv restored: u64,
+    priv dropped: bool,
+}
+
+pub fn Screen.save(screen: Screen) -> SavedScreen {
+    let notes: Vec<SavedNote> = []
+    for note in screen.notes { notes.push(SavedNote { view: note.0.clone(), draft: note.1.clone() }) }
+    SavedScreen {
+        view: screen.view.clone(), history: screen.history.clone(), expanded: screen.expanded.items(),
+        offset: screen.offset, follow: screen.follow,
+        draft: screen.draft.clone(), images: screen.images.clone(), chat_draft: screen.chat_draft.clone(), notes: move notes,
+        task: screen.task.clone(), question: screen.question, error: screen.error.clone(), restored: screen.restored,
+        // The button in focus is not kept, so the next Enter must not send the draft.
+        dropped: screen.dropped || screen.focus.is_some(),
+    }
+}
+
+/// The same as `SavedApp.show_old_images`, for the image of a draft.
+pub fn SavedScreen.show_old_image(mut saved: SavedScreen, old: SavedScreen) {
+    if saved.images.contains(old.image) { saved.image = old.image.clone() }
+}
+
+pub fn Screen.restore(mut screen: Screen, saved: SavedScreen) {
+    screen.view = saved.view.clone()
+    screen.history = saved.history.clone()
+    for seq in saved.expanded { let _ = screen.expanded.insert(seq) }
+    screen.offset = saved.offset
+    screen.follow = saved.follow
+    screen.draft = saved.draft.clone()
+    screen.images = saved.images.clone()
+    if !saved.image.is_empty() { screen.images.push(saved.image.clone()) }
+    screen.chat_draft = saved.chat_draft.clone()
+    for note in saved.notes { screen.notes.push((note.view.clone(), note.draft.clone())) }
+    screen.task = saved.task.clone()
+    screen.question = saved.question
+    screen.error = saved.error.clone()
+    screen.restored = saved.restored
+    screen.dropped = saved.dropped
+    screen.version += 1
+}
+
+@derive(std.Json)
+pub struct SavedTerminal {
+    // The mode from before the first version, for the end.
+    priv mode: Vec<u64>,
+    // Turns off what this version turned on.
+    priv undo: str,
+}
+
+pub fn Terminal.save(terminal: Terminal) -> SavedTerminal {
+    let words: Vec<u64> = []
+    for word in terminal.mode.words { words.push(word) }
+    SavedTerminal { mode: move words, undo: MODES_OFF.clone() }
+}
+
+/// Go on in the window of the version before. The terminal is still in raw mode
+/// and on its second screen, so typed keys are not lost.
+pub fn SavedTerminal.restore(saved: SavedTerminal) -> Terminal needs { std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let mode = std.sys.TtyMode { words: [0; 9] }
+    for i in 0..std.num.min<u64>(saved.mode.len(), 9) { mode.words[i] = saved.mode[i] }
+    let poll = std.sys.Poll.open()?
+    errdefer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register(mut poll, 0, .{raw: 1}, std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.write_out("${saved.undo}$MODES_ON")?
+    Terminal { decoder: bus_station.dashboard_keys.Decoder.new(), poll: move poll, mode, last_read: 0 }
+}

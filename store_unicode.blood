@@ -1,0 +1,144 @@
+// Canonical decomposition, ordering and composition per Unicode Standard Annex #15.
+namespace bus_station.store_unicode
+
+
+priv const SYLLABLE_BASE: u32 = 0xAC00
+priv const LEADING_BASE: u32 = 0x1100
+priv const VOWEL_BASE: u32 = 0x1161
+priv const TRAILING_BASE: u32 = 0x11A7
+priv const LEADING_COUNT: u32 = 19
+priv const VOWEL_COUNT: u32 = 21
+priv const TRAILING_COUNT: u32 = 28
+priv const VOWELS_AND_TRAILERS: u32 = 588
+priv const SYLLABLE_COUNT: u32 = 11172
+priv const SCALAR_RANGE: u64 = 0x110000
+
+@derive(Copy)
+priv struct Scalar {
+    code: u32
+    class: u32
+}
+
+priv fn table_index(keys: [u32], key: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if keys[mid] < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn class_of(code: u32) -> u32 {
+    let index = table_index(CLASS_KEYS, code)
+    if index < CLASS_KEYS.len() && CLASS_KEYS[index] == code {
+        return CLASS_VALUES[index]
+    }
+    0
+}
+
+priv fn add_decomposed(mark: u32, mut ordered: Vec<Scalar>, mut marks: Vec<Scalar>) {
+    let class = class_of(mark)
+    let item = Scalar { code: mark, class }
+    if class == 0 {
+        flush_marks(mut ordered, mut marks)
+        ordered.push(item)
+    } else {
+        marks.push(item)
+    }
+}
+
+priv fn flush_marks(mut ordered: Vec<Scalar>, mut marks: Vec<Scalar>) {
+    marks.sort_by_key { x => x.class }
+    for mark in marks {
+        ordered.push(mark)
+    }
+    marks.clear()
+}
+
+priv fn decompose(code: u32, mut ordered: Vec<Scalar>, mut marks: Vec<Scalar>) {
+    if code >= SYLLABLE_BASE && code < SYLLABLE_BASE + SYLLABLE_COUNT {
+        let index = code - SYLLABLE_BASE
+        add_decomposed(LEADING_BASE + index / VOWELS_AND_TRAILERS, mut ordered, mut marks)
+        add_decomposed(VOWEL_BASE + (index % VOWELS_AND_TRAILERS) / TRAILING_COUNT, mut ordered, mut marks)
+        if index % TRAILING_COUNT != 0 {
+            add_decomposed(TRAILING_BASE + index % TRAILING_COUNT, mut ordered, mut marks)
+        }
+        return
+    }
+    let index = table_index(DECOMP_KEYS, code)
+    if index < DECOMP_KEYS.len() && DECOMP_KEYS[index] == code {
+        let start = DECOMP_OFFSETS[index].to_u64()
+        let end = DECOMP_OFFSETS[index + 1].to_u64()
+        for at in start..end {
+            add_decomposed(DECOMP_VALUES[at], mut ordered, mut marks)
+        }
+    } else {
+        add_decomposed(code, mut ordered, mut marks)
+    }
+}
+
+priv fn compose(first: u32, second: u32) -> Option<u32> {
+    if first >= LEADING_BASE && first < LEADING_BASE + LEADING_COUNT &&
+        second >= VOWEL_BASE && second < VOWEL_BASE + VOWEL_COUNT {
+        let left = (first - LEADING_BASE) * VOWEL_COUNT
+        return .Some(SYLLABLE_BASE + (left + second - VOWEL_BASE) * TRAILING_COUNT)
+    }
+    if first >= SYLLABLE_BASE && first < SYLLABLE_BASE + SYLLABLE_COUNT &&
+        (first - SYLLABLE_BASE) % TRAILING_COUNT == 0 &&
+        second > TRAILING_BASE && second < TRAILING_BASE + TRAILING_COUNT {
+        return .Some(first + second - TRAILING_BASE)
+    }
+    let key = first.to_u64() * SCALAR_RANGE + second.to_u64()
+    let lo: u64 = 0
+    let hi = COMP_KEYS.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if COMP_KEYS[mid] < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < COMP_KEYS.len() && COMP_KEYS[lo] == key {
+        return .Some(COMP_VALUES[lo])
+    }
+    .None
+}
+
+pub fn nfc(text: str) -> str {
+    if std.text.is_ascii(text) {
+        return text.clone()
+    }
+    let ordered: Vec<Scalar> = []
+    let marks: Vec<Scalar> = []
+    for code in text.chars() {
+        decompose(code, mut ordered, mut marks)
+    }
+    flush_marks(mut ordered, mut marks)
+    let output: Vec<u32> = Vec.with_capacity(ordered.len())
+    let starter: Option<u64> = .None
+    let previous_class: u32 = 0
+    for scalar in ordered {
+        if starter is .Some(index) && (previous_class == 0 || previous_class < scalar.class) {
+            if compose(output[index], scalar.code) is .Some(composed) {
+                output[index] = composed
+                continue
+            }
+        }
+        if scalar.class == 0 {
+            starter = .Some(output.len())
+        }
+        previous_class = scalar.class
+        output.push(scalar.code)
+    }
+    let normalized = ""
+    for code in output {
+        std.text.push_char(mut normalized, std.text.Char(code))
+    }
+    normalized
+}

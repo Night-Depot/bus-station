@@ -1,0 +1,169 @@
+namespace bus_station.store
+
+priv fn relay(mut s: Station, seq: u64, target: str, related: Option<str> = .None) -> Message fails { Error } {
+    forward_private(mut s, "DispatchDesk", seq, target, related, 100.0)?
+}
+
+/// Alpha owns api and Beta owns search.
+priv fn two_owned_tasks() -> Station fails { Error } {
+    let s = routing_fixture()?
+    for (task, owner) in [("api", "Alpha"), ("search", "Beta")] {
+        let _ = original(mut s, task)?
+        let _ = assign_root(mut s, "DispatchDesk", task, owner, .None, 100.0)?
+    }
+    s
+}
+
+priv fn ask_choice(mut s: Station, id: str, task: str) -> u64 fails { Error } {
+    let question = ask_operator(mut s, id, task, "ask-$task", "Which option for $task?", ["Keep", "Break"], 100.0)?
+    relay(mut s, question.seq, "You")?.seq
+}
+
+priv fn open_cards(s: Station) -> Vec<u64> fails { Error } {
+    let seqs: Vec<u64> = []
+    for card in operator_questions(s, "You")? { seqs.push(card.seq) }
+    seqs
+}
+
+priv fn received(s: Station, id: str, text: str) -> u64 fails { Error } {
+    search(s, id, Search { peer: .Some("DispatchDesk"), sender: .Some("DispatchDesk"), query: .Some(text.clone()) })?.messages.len()
+}
+
+test "forwarding returns an answer only to the agent that asked" {
+    let s = routing_fixture()?
+    register(mut s, "WorkerA", "worker", 100.0)?
+    register(mut s, "WorkerB", "worker", 100.0)?
+    let task: Option<str> = .Some("question-task")
+    let q1 = tell(mut s, "WorkerA", "q1", "QUESTION | Which field?", task)?
+    let q2 = tell(mut s, "WorkerB", "q2", "QUESTION | What limit?", task)?
+    let alone = tell(mut s, "Alpha", "early", "ANSWER | too early", task)?
+    assert answer_destination(s, "DispatchDesk", alone)?.is_none()
+    let copy = relay(mut s, q1, "Alpha")?
+    assert copy.body == "FORWARD | from=WorkerA | ref=$q1\nQUESTION | Which field?"
+    assert copy.task_id == task
+    assert relay(mut s, q1, "Alpha")?.seq == copy.seq
+    assert open_cards(s)?.is_empty()
+    let only = tell(mut s, "Alpha", "only", " ANSWER | name", task)?
+    assert answer_destination(s, "DispatchDesk", only)? == .Some("WorkerA")
+    // The answer came before this forward, so it stays unambiguous.
+    let _ = relay(mut s, q2, "Alpha")?
+    assert answer_destination(s, "DispatchDesk", only)? == .Some("WorkerA")
+
+    let bad = tell(mut s, "Alpha", "bad", "ANSWER | yes", task)?
+    let exact = tell(mut s, "Alpha", "ans", "ANSWER | ref=$q1 | field name", task)?
+    let wrong = tell(mut s, "Alpha", "wrong", "ANSWER | ref=$bad | field name", task)?
+    let text = tell(mut s, "Alpha", "text", "ANSWER | ref=q1 | field name", task)?
+    let foreign = tell(mut s, "Beta", "foreign", "ANSWER | ref=$q1 | field name", task)?
+    let other_task = tell(mut s, "Alpha", "other", "ANSWER | ref=$q1 | field name", .Some("other-task"))?
+    let count = s.history.len()
+    for seq in [bad, wrong, text, foreign, other_task] {
+        assert !(try answer_destination(s, "DispatchDesk", seq)).is_ok()
+        assert !(try relay(mut s, seq, "WorkerA")).is_ok()
+        assert !(try relay(mut s, seq, "You")).is_ok()
+    }
+    assert !(try relay(mut s, exact, "WorkerB")).is_ok()
+    assert s.history.len() == count
+    let returned = relay(mut s, exact, "WorkerA")?
+    assert returned.channel == pair("DispatchDesk", "WorkerA")
+    assert returned.task_id == task
+
+    let _ = relay(mut s, q2, "You")?
+    let reply = tell(mut s, "You", "reply", "100", .Some("reply-id"))?
+    assert !(try relay(mut s, reply, "WorkerA", task)).is_ok()
+    let _ = relay(mut s, reply, "WorkerB", task)?
+}
+
+test "forwarding never reuses a routed operator message for another task" {
+    let s = two_owned_tasks()?
+    let api = ask_choice(mut s, "Alpha", "api")?
+    let search_card = ask_choice(mut s, "Beta", "search")?
+    let answer = operator_choose_question(mut s, "You", api, "answer-api", "Keep", 100.0)?
+    let update = operator_followup(mut s, "You", "api", "update-api", "Add a response cache", 100.0)?
+    let count = s.history.len()
+    assert !(try relay(mut s, answer.seq, "Beta", .Some("search"))).is_ok()
+    assert !(try relay(mut s, update.seq, "Beta", .Some("search"))).is_ok()
+    assert s.history.len() == count
+    assert open_cards(s)? == [search_card]
+}
+
+test "forwarding an operator reply closes its question" {
+    let s = two_owned_tasks()?
+    let card = ask_choice(mut s, "Alpha", "api")?
+    let reply = tell(mut s, "You", "typed", "Keep old URLs", .Some("typed"))?
+    // Beta never asked anything about the api task.
+    assert !(try relay(mut s, reply, "Beta", .Some("api"))).is_ok()
+    assert !(try relay(mut s, reply, "Alpha", .Some("unknown"))).is_ok()
+    let sent = relay(mut s, reply, "Alpha", .Some("api"))?
+    assert sent.body == "FORWARD | from=You | ref=$reply\nKeep old URLs"
+    assert open_cards(s)?.is_empty()
+    assert !(try operator_choose_question(mut s, "You", card, "contradiction", "Break", 100.0)).is_ok()
+    assert received(s, "Alpha", "Break")? == 0
+    assert relay(mut s, reply, "Alpha", .Some("api"))?.seq == sent.seq
+    assert !(try relay(mut s, reply, "Beta", .Some("search"))).is_ok()
+}
+
+test "forwarding one typed reply answers one question" {
+    let s = two_owned_tasks()?
+    let _ = ask_choice(mut s, "Alpha", "api")?
+    let search_card = ask_choice(mut s, "Beta", "search")?
+    let reply = tell(mut s, "You", "typed", "Only on staging", .Some("typed"))?
+    let _ = relay(mut s, reply, "Alpha", .Some("api"))?
+    assert !(try relay(mut s, reply, "Beta", .Some("search"))).is_ok()
+    assert received(s, "Alpha", "Only on staging")? == 1
+    assert received(s, "Beta", "Only on staging")? == 0
+    assert open_cards(s)? == [search_card]
+    // Two open questions of one agent need an answer under the exact card.
+    let more = ask_operator(mut s, "Beta", "search", "more", "And the order?", ["Up", "Down"], 100.0)?
+    let _ = relay(mut s, more.seq, "You")?
+    let vague = tell(mut s, "You", "vague", "Keep", .Some("vague"))?
+    assert !(try relay(mut s, vague, "Beta", .Some("search"))).is_ok()
+}
+
+test "plain answers reach only the last open question" {
+    let s = two_owned_tasks()?
+    let asked = tell(mut s, "Alpha", "q-a", "QUESTION | Preserve URL compatibility?", .Some("api"))?
+    assert !is_structured_operator_question(s, "DispatchDesk", asked)
+    let older = relay(mut s, asked, "You")?.seq
+    let asked = tell(mut s, "Beta", "q-b", "QUESTION | How many results?", .Some("search"))?
+    let newer = relay(mut s, asked, "You")?.seq
+    assert open_cards(s)? == [newer, older]
+
+    // An explicit update is already work, not an answer.
+    let update = operator_followup(mut s, "You", "api", "amendment", "Add a cache", 100.0)?
+    assert !dispatch_plain_answer(mut s, "DispatchDesk", update.seq, 100.0)?
+    let after_notice = tell(mut s, "You", "late", "25 results", .Some("late"))?
+    assert !dispatch_plain_answer(mut s, "DispatchDesk", after_notice, 100.0)?
+    assert !(try dispatch_plain_answer(mut s, "DispatchDesk", asked, 100.0)).is_ok()
+    assert !(try dispatch_plain_answer(mut s, "Alpha", after_notice, 100.0)).is_ok()
+    assert open_cards(s)? == [newer, older]
+
+    let answer = operator_answer_question(mut s, "You", older, "reply", "Keep the old route.", 100.0)?
+    assert !(try dispatch_operator_followup(mut s, "DispatchDesk", answer.seq, "search", 100.0)).is_ok()
+    let question = ask_operator(mut s, "Beta", "search", "limit", "Which limit?", ["Ten", "Fifty"], 100.0)?
+    assert is_structured_operator_question(s, "DispatchDesk", question.seq)
+    assert !is_structured_operator_question(s, "Alpha", question.seq)
+    assert !is_structured_operator_question(s, "DispatchDesk", 0)
+    let card = relay(mut s, question.seq, "You")?.seq
+    let plain = tell(mut s, "You", "plain", "25 results", .Some("candidate"))?
+    assert dispatch_plain_answer(mut s, "DispatchDesk", plain, 100.0)?
+    let count = s.history.len()
+    assert dispatch_plain_answer(mut s, "DispatchDesk", plain, 100.0)?
+    let second = tell(mut s, "You", "second", "26 results", .Some("second"))?
+    assert !dispatch_plain_answer(mut s, "DispatchDesk", second, 100.0)?
+    assert s.history.len() == count + 1
+    assert s.history[count - 1].body == "ANSWER | ref=${question.seq} | from=You\n25 results"
+    assert s.history[count - 1].channel == pair("DispatchDesk", "Beta")
+    assert !(try assign_root(mut s, "DispatchDesk", "candidate", "Alpha", .None, 100.0)).is_ok()
+    assert open_cards(s)? == [newer]
+    assert card > newer
+}
+
+test "forwarding an operator message without a task needs no assignment" {
+    let s = routing_fixture()?
+    let note = tell(mut s, "You", "note", "CI is down until noon.", .None)?
+    let sent = relay(mut s, note, "Alpha")?
+    assert sent.body == "FORWARD | from=You | ref=$note\nCI is down until noon."
+    assert sent.task_id.is_none()
+    assert operator_tasks(s, "You")?.is_empty()
+    assert !(try broadcast_operator_message(mut s, "DispatchDesk", note, 100.0)).is_ok()
+}

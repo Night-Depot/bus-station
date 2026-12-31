@@ -1,0 +1,519 @@
+/// Trusted foreground entry points and the resident Dispatcher supervisor.
+namespace bus_station.protocol
+
+priv fn clip(text: str, limit: u64) -> str {
+    text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), limit))].clone()
+}
+
+/// Private foreground view.
+pub fn StationApp.operator_snapshot(app: StationApp, now: f64, limit: u64) -> bus_station.store.OperatorSnapshot
+    fails { bus_station.store.Error } {
+    bus_station.store.operator_snapshot(app.station, now, limit)?
+}
+
+/// Foreground only: the title of every task the operator can see, by ID.
+pub fn StationApp.operator_task_titles(app: StationApp) -> Map<str, str> fails { bus_station.store.Error } {
+    let titles: Map<str, str> = Map.new()
+    for task in bus_station.store.operator_tasks(app.station, "You")? {
+        titles.insert(task.id.clone(), task.title.clone())
+    }
+    titles
+}
+
+pub fn StationApp.operator_submit(mut app: StationApp, text: str, now: f64) -> bus_station.store.Message
+    fails { bus_station.store.Error } {
+    bus_station.store.operator_submit(mut app.station, text, now)?
+}
+
+/// Foreground only: a listed choice or typed answer to one open question.
+pub fn StationApp.operator_answer(mut app: StationApp, question: u64, body: str, listed: bool, now: f64)
+    -> bus_station.store.Message fails { bus_station.store.Error } {
+    // As in operator_submit. Every message moves the number on.
+    let id = "operator-${app.station.history.len() + 1}"
+    if listed {
+        bus_station.store.operator_choose_question(mut app.station, "You", question, id, body, now)?
+    } else {
+        bus_station.store.operator_answer_question(mut app.station, "You", question, id, body, now)?
+    }
+}
+
+/// Foreground only: more instructions for a task that already has an owner.
+pub fn StationApp.operator_followup(mut app: StationApp, task: str, body: str, now: f64)
+    -> bus_station.store.Message fails { bus_station.store.Error } {
+    let id = "operator-${app.station.history.len() + 1}"
+    bus_station.store.operator_followup(mut app.station, "You", task, id, body, now)?
+}
+
+/// Foreground only: decide exactly the revision that the operator read.
+pub fn StationApp.operator_decide_review(mut app: StationApp, id: str, revision: str, approve: bool, feedback: str, now: f64)
+    fails { bus_station.store.Error } {
+    bus_station.store.decide_review(mut app.station, "You", id, revision, approve, feedback, now)?
+}
+
+/// Foreground only: ask the host to hide agents whose work is finished.
+pub fn StationApp.operator_archive_finished(mut app: StationApp, now: f64) fails { bus_station.store.Error } {
+    let id = "operator-archive-${app.station.history.len() + 1}"
+    let _ = bus_station.store.operator_request_archive_finished(mut app.station, "You", id, now)?
+}
+
+/// The models as the Settings view shows them.
+pub fn StationApp.model_settings(app: StationApp) -> bus_station.dashboard.ModelSettings {
+    let settings = app.settings
+    let roles: Vec<bus_station.dashboard.RoleModel> = []
+    for role in bus_station.model_config.ROLES {
+        let model = settings.model(role)
+        roles.push(bus_station.dashboard.RoleModel {
+            role: role.label(), warning: settings.warning(role),
+            model: bus_station.dashboard.ModelChoice { provider: model.provider.label(), id: model.id.clone(), label: settings.label(model) },
+        })
+    }
+    let catalog: Vec<bus_station.dashboard.ModelChoice> = []
+    for row in settings.catalog.models {
+        catalog.push(bus_station.dashboard.ModelChoice { provider: row.model.provider.label(), id: row.model.id.clone(), label: row.label.clone() })
+    }
+    bus_station.dashboard.ModelSettings { roles: move roles, catalog: move catalog, saved: settings.saved(), note: settings.catalog.note.clone(), log: app.log.link.clone(),
+        active_limit: settings.limits.active, archived_limit: settings.limits.archived }
+}
+
+priv const DISPATCHER: str = "DispatchDesk"
+priv const MAX_REGISTRY: u64 = 48
+// Same limit as the ledger, whose constant is private to the store.
+priv const MAX_REROUTES: u64 = 2
+
+priv linear struct ActiveTurn {
+    turn: bus_station.managed_provider.Turn,
+    message: bus_station.store.Message,
+    // Newest message the Dispatcher had sent when the turn started.
+    mark: u64,
+    // Set when the model only classifies this operator message.
+    dialogue: Option<Dialogue>,
+}
+
+pub linear struct Coordinator {
+    priv config: bus_station.managed_provider.Config,
+    priv active: Option<ActiveTurn>,
+    priv discovery: Option<bus_station.model_config.Discovery>,
+    priv titles: Vec<TitleTurn>,
+    priv agents: Vec<AgentRun>,
+    priv polled: u64,
+    priv hook: Option<bus_station.codex_hook.Lookup>,
+    // The hook lookup has ended, with or without a trusted hook.
+    priv hook_settled: bool,
+    // Foreground only: why Codex agents cannot ask the operator, or empty.
+    pub approvals_notice: str,
+    pub status: str,
+}
+
+priv fn wall_seconds() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+}
+
+priv fn program(provider: bus_station.managed_provider.Provider) -> str {
+    if provider is .Claude { "claude" } else { "codex" }
+}
+
+/// Register the foreground identities. The caller retains this supervisor
+/// while the station runs.
+pub fn Coordinator.start(mut app: StationApp, root: str, settings: bus_station.model_config.Settings, port: u16)
+    -> Coordinator needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, bus_station.store.Error } {
+    let workspace = std.path.resolve(root)?
+    if !(std.sys.Fs.stat(workspace)?.kind is .Dir) { fail std.sys.io(.NotDir, root) }
+    bus_station.store.start_operator_chat(mut app.station, wall_seconds())?
+    let _ = bus_station.store.set_responsibility(mut app.station, DISPATCHER, "Route user requests and agent questions", "routing")?
+    bus_station.store.mark_managed(mut app.station, DISPATCHER)?
+    bus_station.store.set_managed_status(mut app.station, DISPATCHER, "idle")?
+    app.settings = settings.clone()
+    let model = settings.model(.Dispatcher)
+    Coordinator {
+        config: bus_station.managed_provider.Config {
+            provider: model.provider,
+            executable: program(model.provider),
+            root: move workspace,
+            model: model.id.clone(),
+            port,
+            agent: DISPATCHER,
+            instructions: DISPATCHER_POLICY,
+        },
+        active: .None,
+        discovery: .None,
+        titles: [],
+        agents: [],
+        polled: 0,
+        hook: .None,
+        hook_settled: false,
+        approvals_notice: "",
+        status: "Dispatcher is ready",
+    }
+}
+
+/// Let agents ask for tool permissions. Only a foreground that shows the
+/// requests to the operator may call this. It affects agents that start later.
+pub fn Coordinator.accept_approvals(mut supervisor: Coordinator) needs { std.sys.Env } {
+    // The operator can take longer than Claude's idle limit. The answer limit
+    // of the station and the end of the turn still close every request.
+    let limit = "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"
+    let environment: Vec<str> = ["$limit=0"]
+    for (key, value) in std.sys.Env.vars() {
+        if key != limit && key != bus_station.codex_hook.TOKEN_VARIABLE { environment.push("$key=$value") }
+    }
+    supervisor.config.environment = move environment
+}
+
+/// Ask the local CLIs which models they offer. This sends no user turn.
+pub fn Coordinator.discover_models(mut supervisor: Coordinator, mut app: StationApp) needs { std.sys.Clock, bus_station.carried.Children } {
+    app.settings.pending = true
+    let started = bus_station.model_config.Discovery.start(supervisor.config.root, std.sys.Clock.now())
+    close_discovery(std.mem.replace(mut supervisor.discovery, .Some(move started)))
+}
+
+priv fn close_discovery(move discovery: Option<bus_station.model_config.Discovery>) needs { bus_station.carried.Children } {
+    match move discovery {
+        .Some(open) => open.close(),
+        .None => (),
+    }
+}
+
+priv fn step_discovery(mut supervisor: Coordinator, mut app: StationApp) needs { std.sys.Clock, bus_station.carried.Children } {
+    let .Some(discovery) = std.mem.take(mut supervisor.discovery) else { return }
+    if discovery.step(std.sys.Clock.now()) is .Some(catalog) {
+        app.settings.catalog = catalog.clone()
+        app.settings.pending = false
+        discovery.close()
+    } else {
+        close_discovery(std.mem.replace(mut supervisor.discovery, .Some(move discovery)))
+    }
+}
+
+/// Foreground only: change the model of a role and save the choice.
+pub fn StationApp.choose_model(mut app: StationApp, role: str, provider: str, id: str) needs { std.sys.Fs }
+    fails { bus_station.store.Error } {
+    let .Some(chosen) = bus_station.model_config.role_named(role) else { fail bus_station.store.Error { message: "unknown role" } }
+    let source: bus_station.managed_provider.Provider = if provider == "Codex" { .Codex } else { .Claude }
+    app.settings.choose(chosen, bus_station.model_config.Model { provider: source, id: id.clone() }) catch {
+        bus_station.CliError { message } => fail bus_station.store.Error { message },
+    }
+}
+
+/// Foreground only: change how many agents stay active or archived and save it.
+pub fn StationApp.choose_limit(mut app: StationApp, archived: bool, value: u64) needs { std.sys.Fs }
+    fails { bus_station.store.Error } {
+    let limits = app.settings.limits
+    if archived { limits.archived = value } else { limits.active = value }
+    app.settings.choose_limits(limits) catch {
+        bus_station.CliError { message } => fail bus_station.store.Error { message },
+    }
+}
+
+priv fn stop_active(move active: Option<ActiveTurn>) needs { bus_station.carried.Children } {
+    match move active {
+        .Some(live) => {
+            let ActiveTurn { turn, .. } = live
+            bus_station.managed_provider.Turn.abort(move turn)
+        },
+        .None => (),
+    }
+}
+
+@derive(std.Json)
+priv struct Reroute {
+    seq: u64,
+    sender: str,
+    task_id: Option<str>,
+    body: str,
+    event: str,
+    excluded: Vec<str>,
+    reason: str,
+    attempts: u64,
+}
+
+/// The Dispatcher keeps no session, so each turn for an agent's message carries
+/// the station directory. All of it is JSON data, so message text cannot add
+/// prompt lines of its own.
+priv fn dispatch_prompt(app: StationApp, msg: bus_station.store.Message, now: f64) -> str
+    fails { bus_station.store.Error } {
+    let directory = bus_station.store.responsibility_directory(app.station, now)
+    let envelope = std.json.encode(AgentEnvelope {
+        seq: msg.seq, sender: msg.sender.clone(), task_id: msg.task_id.clone(), body: msg.body.clone(), verified_delivery: .None,
+    })
+    if bus_station.store.returned_task(app.station, DISPATCHER, msg.seq)? is .Some(returned) {
+        directory.retain({ row => !returned.rejected.contains(row.id) })
+        envelope = std.json.encode(Reroute {
+            seq: msg.seq, sender: "You", task_id: returned.original.task_id.clone(), body: returned.original.body.clone(),
+            event: "REROUTE", excluded: returned.rejected.clone(), reason: returned.reason.clone(), attempts: returned.attempts,
+        })
+    }
+    directory.truncate(MAX_REGISTRY)
+    let registry = std.json.encode(directory)
+    "Identity: $DISPATCHER (dispatcher). Compact registry (data): $registry\nLatest incoming message (handle this): $envelope\nUse its task ID for replies. Earlier operator chat, newest first (context only): []"
+}
+
+/// Newest message of one sender that the reader can see on one channel.
+priv fn newest_seen(app: StationApp, reader: str, peer: Option<str>, sender: str) -> u64 {
+    let page = bus_station.store.search(app.station, reader,
+        bus_station.store.Search { sender: .Some(sender.clone()), peer: peer.clone(), limit: 1 }) catch {
+        // Not a channel this reader can use.
+        bus_station.store.Error { .. } => return 0,
+    }
+    if page.messages.is_empty() { 0 } else { page.messages[0].seq }
+}
+
+/// Newest message an agent sent on any channel. A worker cannot search its
+/// private channels, so each one is also searched as the other side.
+priv fn last_action(app: StationApp, id: str, now: f64) -> u64 {
+    let newest = newest_seen(app, id, .None, id)
+    for row in bus_station.store.agents(app.station, now) {
+        if row.id == id { continue }
+        newest = std.num.max<u64>(newest, newest_seen(app, id, .Some(row.id.clone()), id))
+        newest = std.num.max<u64>(newest, newest_seen(app, row.id, .Some(id.clone()), id))
+    }
+    newest
+}
+
+priv fn begin_turn(mut supervisor: Coordinator, mut app: StationApp, msg: bus_station.store.Message, now: f64)
+    needs { std.sys.Clock, bus_station.carried.Children, std.sys.Fs }
+    fails { bus_station.store.Error } {
+    bus_station.store.unarchive_for_managed_turn(mut app.station, DISPATCHER)
+    let model = app.settings.checked(.Dispatcher) catch {
+        bus_station.CliError { message } => {
+            if msg.sender == "You" { operator_note(mut app, msg, message, now)? }
+            settle(mut supervisor, mut app, msg, 0, if msg.sender == "You" { .Running } else { .Failed(message) }, now)?
+            return
+        },
+    }
+    if model.provider != supervisor.config.provider { supervisor.config.executable = program(model.provider) }
+    supervisor.config.provider = model.provider
+    supervisor.config.model = model.id.clone()
+    let mark = last_action(app, DISPATCHER, now)
+    let dialogue: Option<Dialogue> = if msg.sender == "You" { .Some(open_dialogue(app, msg)?) } else { .None }
+    let prompt = if dialogue is .Some(open) { open.prompt.clone() } else { dispatch_prompt(app, msg, now)? }
+    supervisor.config.schema = if dialogue.is_some() { DIALOGUE_SCHEMA } else { "" }
+    let limit = if dialogue.is_some() { DIALOGUE_LIMIT_MS } else { bus_station.managed_provider.TURN_MS }
+    let image = turn_image(app, DISPATCHER, "dispatcher", msg)
+    let turn = start_turn(mut app, supervisor.config, DISPATCHER, msg.task_id, prompt, limit, image) catch {
+        std.sys.IoError { .. } => {
+            let name = supervisor.config.provider.label()
+            settle(mut supervisor, mut app, msg, mark, .Failed("cannot start local $name"), now, dialogue)?
+            return
+        },
+        bus_station.managed_provider.Error { message } => {
+            settle(mut supervisor, mut app, msg, mark, .Failed(message.clone()), now, dialogue)?
+            return
+        },
+    }
+    supervisor.status = if msg.sender == "You" { "Dispatcher is processing an operator message" } else { "Dispatcher is processing a message from ${msg.sender}" }
+    stop_active(std.mem.replace(mut supervisor.active, .Some(ActiveTurn { turn: move turn, message: msg.clone(), mark, dialogue: move dialogue })))
+    bus_station.store.touch(mut app.station, DISPATCHER, true, now)?
+    bus_station.store.set_managed_status(mut app.station, DISPATCHER, "running")?
+}
+
+/// Deliveries with one possible destination need no provider turn. Returns
+/// false when the Dispatcher has to decide.
+priv fn route_delivery(mut app: StationApp, msg: bus_station.store.Message, now: f64) -> bool
+    fails { bus_station.store.Error } {
+    if bus_station.store.returned_task(app.station, DISPATCHER, msg.seq)? is .Some(returned) {
+        if returned.attempts < MAX_REROUTES { return false }
+        bus_station.store.block_returned(mut app.station, DISPATCHER, msg.seq,
+            "Two reroutes exhausted; no further automatic assignment. Please clarify the task.", now)?
+        return true
+    }
+    let text = msg.body.trim()
+    // A return event of the ledger that has already been handled.
+    if msg.request_id.starts_with("reroute-") && text.starts_with("REROUTE |") { return true }
+    if text.starts_with("STATUS |") {
+        if text.starts_with("STATUS | ref=") {
+            relay_status(mut app, msg, now)?
+        } else if text["STATUS |".len()..text.len()].trim().len() > 0 &&
+            bus_station.store.follows_operator_update(app.station, DISPATCHER, msg) {
+            let _ = bus_station.store.forward_private(mut app.station, DISPATCHER, msg.seq, "You", .None, now)?
+        }
+        return true
+    }
+    if bus_station.store.is_structured_operator_question(app.station, DISPATCHER, msg.seq) {
+        // The agent already chose to ask the operator, with its own choices.
+        let _ = bus_station.store.forward_private(mut app.station, DISPATCHER, msg.seq, "You", .None, now)?
+        return true
+    }
+    if text.starts_with("REROUTE") {
+        // Raw text cannot transfer ownership or masquerade as completion.
+        reply_notice(mut app, msg, "return-tool-needed", "REQUEST | Use return_task with the original task_id and assignment seq. A text REROUTE does not transfer an assignment.", now)?
+        return true
+    }
+    if text.starts_with("ANSWER |") {
+        match try bus_station.store.answer_destination(app.station, DISPATCHER, msg.seq) {
+            .Ok(.Some(asker)) => {
+                let _ = bus_station.store.forward_private(mut app.station, DISPATCHER, msg.seq, asker, .None, now)?
+                return true
+            },
+            .Err(_) => {
+                reply_notice(mut app, msg, "answer-ref", "REQUEST | Include the original forwarded question ref: ANSWER | ref=<seq> | your answer.", now)?
+                return true
+            },
+            _ => (),
+        }
+    }
+    let done = text.starts_with("DONE |")
+    // A stale, unapproved or repeated completion is not news for the operator.
+    if done && msg.task_id is .Some(task) && !bus_station.store.close_root(mut app.station, DISPATCHER, task, msg.sender) { return true }
+    let report = done || text.starts_with("PROGRESS |") || text.starts_with("RESULT |") || text.starts_with("START |") || text.starts_with("BLOCKED |")
+    let child_note = bus_station.store.owns_child(app.station, DISPATCHER, msg.sender) &&
+        !text.starts_with("QUESTION") && !text.starts_with("REQUEST")
+    if !report && !child_note { return false }
+    let _ = bus_station.store.forward_private(mut app.station, DISPATCHER, msg.seq, "You", .None, now)?
+    true
+}
+
+/// Tell an agent how to send what the host could not use. A refused notice
+/// changes nothing.
+priv fn reply_notice(mut app: StationApp, msg: bus_station.store.Message, request: str, notice: str, now: f64) fails { bus_station.store.Error } {
+    let _ = bus_station.store.publish(mut app.station, DISPATCHER, "$request-${msg.seq}", notice, .Some(msg.sender.clone()), msg.task_id, now)?
+}
+
+/// Pass on "STATUS | ref=<seq> | <text>" from the owner that was asked. Any
+/// other status is nobody's answer.
+priv fn relay_status(mut app: StationApp, msg: bus_station.store.Message, now: f64) fails { bus_station.store.Error } {
+    let text: str = msg.body.trim().clone()
+    let lead = "STATUS | ref="
+    if !text.starts_with(lead) { return }
+    let rest: str = text[lead.len()..text.len()].clone()
+    let at = rest.find(" | ") ?? rest.len()
+    if at == rest.len() { return }
+    let reference = std.num.parse_u64(rest[0..at]) catch { std.Malformed { .. } | std.Overflow { .. } => return }
+    let _ = bus_station.store.relay_operator_task_status(mut app.station, DISPATCHER, msg.seq, reference, rest[at + 3..rest.len()], now)?
+}
+
+/// Whether an operator message was attached or routed before its own turn.
+priv fn already_handled(app: StationApp, msg: bus_station.store.Message) -> bool
+    fails { bus_station.store.Error } {
+    let pending = bus_station.store.operator_next_dispatch(app.station)?
+    let waiting = if pending is .Some(next) { next.seq == msg.seq } else { false }
+    !waiting || bus_station.store.operator_turn_already_routed(app.station, DISPATCHER, msg.seq)?
+}
+
+/// Settle a delivery without a provider turn. Returns false when it needs one.
+priv fn handle_directly(mut app: StationApp, msg: bus_station.store.Message, in_turn: Set<str>, now: f64) -> bool
+    fails { bus_station.store.Error } {
+    if msg.sender != "You" { return route_delivery(mut app, msg, now)? }
+    if already_handled(app, msg)? { return true }
+    if !bus_station.store.is_archive_finished_control(msg) { return false }
+    archive_agents(mut app, msg, .AllFinished, in_turn, now)?
+    true
+}
+
+/// Handle the oldest unread delivery of any sender.
+priv fn begin_dispatch(mut supervisor: Coordinator, mut app: StationApp, now: f64)
+    needs { std.sys.Clock, bus_station.carried.Children, std.sys.Fs }
+    fails { bus_station.store.Error } {
+    let .Some(msg) = bus_station.store.managed_next_private(app.station, DISPATCHER)? else { return }
+    let handled = handle_directly(mut app, msg, agents_in_turn(supervisor), now) catch {
+        bus_station.store.Error { message } => {
+            settle(mut supervisor, mut app, msg, 0, .Failed(message.clone()), now)?
+            return
+        },
+    }
+    if handled {
+        let _ = bus_station.store.ack(mut app.station, DISPATCHER, msg.seq, .Some(msg.sender.clone()))?
+    } else if !(app.settings.pending && app.settings.needs_catalog()) {
+        // Until the catalog can confirm the saved models, the message stays unread.
+        begin_turn(mut supervisor, mut app, msg, now)?
+    }
+}
+
+/// The final text of a turn about an agent's message goes only to the operator.
+/// An agent hears from the Dispatcher only through an explicit tool call, so
+/// the host itself can never keep an exchange between the two going.
+priv fn deliver_reply(mut app: StationApp, msg: bus_station.store.Message, mark: u64, text: str, now: f64)
+    fails { bus_station.store.Error } {
+    if last_action(app, DISPATCHER, now) > mark { return }
+    let body = if text.trim().is_empty() { "Agent returned without a routing action or result" } else { shorten(text, 1000) }
+    let _ = bus_station.store.publish(mut app.station, DISPATCHER, "result-${msg.seq}", "PROGRESS | $body", .Some("You"), msg.task_id, now)?
+}
+
+/// Consume the delivery and answer it once. A failed turn is reported in the
+/// operator chat and never repeated automatically. The operator can send the
+/// request again, and the original message stays in the history.
+priv fn settle(mut supervisor: Coordinator, mut app: StationApp, msg: bus_station.store.Message, mark: u64,
+    progress: bus_station.managed_provider.Progress, now: f64, dialogue: Option<Dialogue> = .None) fails { bus_station.store.Error } {
+    supervisor.status = "Dispatcher is ready"
+    try {
+        match progress {
+            .Finished(result) => {
+                if dialogue is .Some(open) {
+                    let decision = read_decision(result.structured ?? (result.text ?? ""))
+                    apply_decision(mut app, msg, open, decision, running_loops(supervisor), agents_in_turn(supervisor), now)?
+                } else {
+                    deliver_reply(mut app, msg, mark, result.text ?? "", now)?
+                }
+                // Nothing happens unless this was a return that still has no owner.
+                bus_station.store.block_returned(mut app.station, DISPATCHER, msg.seq,
+                    "No eligible confirmed route. Please clarify this task in the operator chat.", now)?
+            },
+            .Failed(reason) => {
+                if dialogue is .Some(open) {
+                    apply_decision(mut app, msg, open, .None, Set.new(), Set.new(), now)?
+                } else {
+                    supervisor.status = "Dispatcher turn failed: $reason"
+                    bus_station.store.report_dispatch_failure(mut app.station, DISPATCHER, msg.seq, reason, now)?
+                }
+            },
+            .Running => (),
+        }
+    } catch {
+        bus_station.store.Error { message } => {
+            supervisor.status = "Dispatcher reply was not delivered: $message"
+            // The operator would otherwise wait for an answer.
+            if dialogue.is_some() { let _ = try bus_station.store.report_dispatch_failure(mut app.station, DISPATCHER, msg.seq, message, now) }
+        },
+    }
+    // The Dispatcher may have advanced this cursor or attached the message to
+    // another task itself, so do not require it to still be the next delivery.
+    let _ = bus_station.store.ack(mut app.station, DISPATCHER, msg.seq, .Some(msg.sender.clone()))?
+    bus_station.store.set_managed_status(mut app.station, DISPATCHER, "idle")?
+}
+
+/// Advance the Dispatcher and every managed agent without waiting for any
+/// provider process.
+pub fn Coordinator.step(mut supervisor: Coordinator, mut app: StationApp)
+    needs { std.sys.Clock, bus_station.carried.Children, std.sys.Random, std.sys.Fs }
+    fails { bus_station.store.Error } {
+    run_completions(mut app, supervisor.config.root, wall_seconds())
+    step_discovery(mut supervisor, mut app)
+    step_dispatcher(mut supervisor, mut app)?
+    step_agents(mut supervisor, mut app)
+    step_titles(mut supervisor, mut app)
+}
+
+priv fn step_dispatcher(mut supervisor: Coordinator, mut app: StationApp)
+    needs { std.sys.Clock, bus_station.carried.Children, std.sys.Fs }
+    fails { bus_station.store.Error } {
+    let now = wall_seconds()
+    bus_station.store.touch(mut app.station, DISPATCHER, false, now)?
+    let .Some(active) = std.mem.take(mut supervisor.active) else {
+        begin_dispatch(mut supervisor, mut app, now)?
+        return
+    }
+    let ActiveTurn { turn, message, mark, dialogue } = active
+    let progress = pump_turn(mut app, mut turn) catch {
+        std.sys.IoError { .. } => .Failed("Dispatcher pipe I/O failed"),
+    }
+    if progress is .Running {
+        stop_active(std.mem.replace(mut supervisor.active, .Some(ActiveTurn { turn: move turn, message: move message, mark, dialogue: move dialogue })))
+        return
+    }
+    bus_station.managed_provider.Turn.abort(move turn)
+    bus_station.store.touch(mut app.station, DISPATCHER, true, now)?
+    settle(mut supervisor, mut app, message, mark, progress, now, dialogue)?
+}
+
+/// Stop and reap every unfinished turn.
+pub fn Coordinator.close(move supervisor: Coordinator) needs { bus_station.carried.Children } {
+    let Coordinator { active, agents, discovery, titles, hook, .. } = supervisor
+    close_hook(move hook)
+    stop_titles(move titles)
+    close_discovery(move discovery)
+    stop_active(move active)
+    for run in move agents {
+        let AgentRun { active, .. } = run
+        stop_active(move active)
+    }
+}

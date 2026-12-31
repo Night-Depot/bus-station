@@ -1,0 +1,1037 @@
+/// The resident dashboard: view, focus, scrolling and draft. It does no I/O and
+/// changes nothing itself; decisions leave as events that name an exact item.
+namespace bus_station.dashboard
+
+/// Buttons do nothing this soon after they appeared or moved.
+priv const HOLD_NS: u64 = 700_000_000
+
+@derive(Eq)
+pub enum Event {
+    Submit { text: str },
+    PasteImage,
+    /// Put the selected chat text on the clipboard.
+    Copy { text: str },
+    SubmitImage { text: str, task: Option<str>, images: Vec<str> },
+    FollowUp { task: str, text: str },
+    Answer { seq: u64, text: str },
+    Choose { seq: u64, choice: str },
+    Decide { id: u64, allow: bool },
+    Approve { id: str, revision: str },
+    RequestChanges { id: str, revision: str, text: str },
+    ArchiveFinished,
+    SelectModel { role: str, provider: str, id: str },
+    SetLimit { archived: bool, value: u64 },
+    Quit,
+}
+
+@derive(std.Json)
+priv struct Place {
+    view: View,
+    offset: u64,
+}
+
+pub struct Screen {
+    managed: bool,
+    endpoint: str,
+    refresh_ns: u64,
+    color: bool,
+    /// Shown before the key hints, for example a rebuild under `--watch`.
+    pub status: str,
+    snapshot: std.json.Value,
+    data: Data,
+    loaded: u64,
+    /// Load again without waiting for the next refresh.
+    stale: bool,
+    approvals: Vec<bus_station.operator_ui.Approval>,
+    view: View,
+    history: Vec<Place>,
+    expanded: Set<u64>,
+    seen: Map<u64, Set<u64>>,
+    offset: u64,
+    follow: bool,
+    selection: Option<Selection> = .None,
+    seek: Option<Target>,
+    /// What is typed now: the chat's draft, or the note to a review.
+    pub draft: Draft,
+    images: Vec<str> = [],
+    /// The chat's draft while a review note is open.
+    chat_draft: Draft,
+    /// Notes to reviews that were left unsent.
+    notes: Vec<(View, Draft)>,
+    settings: ModelSettings,
+    prompts: AgentPrompts = AgentPrompts {},
+    task: Option<str>,
+    question: Option<u64>,
+    error: str,
+    /// Bytes at the start of the draft that came back unsent.
+    restored: u64,
+    focus: Option<Target>,
+    focus_drawn: bool,
+    focus_ready: bool,
+    /// The screen, not the operator, removed the focus: the next Enter must not
+    /// fall through to sending the draft.
+    dropped: bool,
+    cards_changed: bool,
+    armed: bool,
+    hold_until: u64,
+    click_after: u64,
+    buttons: Vec<(u64, Target)>,
+    /// Something changed since the last draw, so a click may miss its row.
+    moved: bool,
+    blind: bool,
+    width: u64,
+    height: u64,
+    side: u64,
+    board_rows: u64,
+    /// Counts what the frame depends on.
+    version: u64,
+    built: u64,
+    board: Vec<Row>,
+    header: Vec<Row>,
+    body: Vec<Row>,
+    approval_rows: Vec<Row>,
+    approval_offset: u64,
+    approval_next: u64,
+    head: u64,
+    page: u64,
+    settings_row: Option<u64>,
+    notice_row: Option<u64>,
+    events: Vec<Event>,
+}
+
+/// `managed` starts in the Dispatcher chat, otherwise in the overview.
+pub fn Screen.new(managed: bool, endpoint: str, settings: ModelSettings, color: bool, refresh_ns: u64) -> Screen {
+    Screen {
+        managed, endpoint: endpoint.clone(), refresh_ns, color, status: "",
+        snapshot: .Null, data: Data.empty(), loaded: 0, stale: true, approvals: [],
+        view: if managed { .Owner } else { .Overview }, history: [], expanded: Set.new(), seen: Map.new(),
+        offset: 0, follow: managed, seek: .None, draft: Draft.new(""), chat_draft: Draft.new(""), notes: [],
+        settings: settings.clone(), task: .None, question: .None, error: "", restored: 0,
+        focus: .None, focus_drawn: false, focus_ready: false, dropped: false, cards_changed: false, armed: false,
+        hold_until: 0, click_after: 0, buttons: [], moved: true, blind: false,
+        width: 0, height: 0, side: 0, board_rows: 0, version: 1, built: 0,
+        board: [], header: [], body: [], approval_rows: [], approval_offset: 0, approval_next: 0, head: 0, page: 0, settings_row: .None, notice_row: .None, events: [],
+    }
+}
+
+priv fn in_chat(screen: Screen) -> bool { screen.view is .Owner }
+
+/// Whether there is a line to type in.
+priv fn composing(screen: Screen) -> bool { screen.view is .Owner || screen.view is .Feedback { .. } }
+
+/// An answer or a decision, which must never happen by accident.
+priv fn binding(target: Target) -> bool { target is .Choice { .. } || target is .Decision { .. } || target is .Approve { .. } }
+
+/// Change the view and bring the draft that belongs to it.
+priv fn show(mut screen: Screen, view: View) {
+    if screen.view is .Feedback { .. } {
+        let note = std.mem.replace(mut screen.draft, std.mem.replace(mut screen.chat_draft, Draft.new("")))
+        if !note.text.is_empty() { screen.notes.push((screen.view.clone(), move note)) }
+    }
+    screen.view = view.clone()
+    if !(view is .Feedback { .. }) { return }
+    let note = Draft.new("")
+    for i in 0..screen.notes.len() {
+        if screen.notes[i].0 == view { note = screen.notes[i].1.clone() }
+    }
+    screen.notes.retain({ entry => entry.0 != view })
+    screen.chat_draft = std.mem.replace(mut screen.draft, move note)
+}
+
+priv fn clear_focus(mut screen: Screen) {
+    screen.focus = .None
+    screen.focus_drawn = false
+    screen.focus_ready = false
+}
+
+priv fn drop_focus(mut screen: Screen) {
+    if screen.focus.is_some() { screen.dropped = true }
+    clear_focus(mut screen)
+}
+
+/// Other questions or requests than the ones on screen: disable the buttons
+/// until the new ones have been drawn for a moment.
+priv fn cards_differ(mut screen: Screen) {
+    screen.cards_changed = true
+    screen.armed = false
+    screen.version += 1
+    if screen.focus is .Some(target) && (binding(target) || target is .Fold { .. } || target is .Reply { .. }) { drop_focus(mut screen) }
+}
+
+/// Whether to call `load`. A list that is scrolled or unfolded stands still, as
+/// the PAUSED mark says; the chat always goes on.
+pub fn Screen.due(screen: Screen, now: u64) -> bool {
+    if screen.stale { return true }
+    let live = in_chat(screen) || (screen.offset == 0 && screen.expanded.is_empty())
+    live && now - std.num.min(now, screen.loaded) >= screen.refresh_ns
+}
+
+/// Take a new operator snapshot, as JSON.
+pub fn Screen.load(mut screen: Screen, snapshot: str, now: u64) {
+    let value = std.json.Value.parse(snapshot) ?? .Null
+    let data = Data.read(value)
+    let same = data.questions == screen.data.questions
+    screen.snapshot = move value
+    screen.data = move data
+    screen.loaded = now
+    screen.stale = false
+    screen.version += 1
+    if !same { cards_differ(mut screen) }
+}
+
+/// Take the requests that wait now. Call it before `input`, every time.
+pub fn Screen.set_approvals(mut screen: Screen, move requests: Vec<bus_station.operator_ui.Approval>) {
+    requests.sort_by_key { row => row.id }
+    if requests == screen.approvals { return }
+    for old in screen.approvals {
+        if !requests.contains(old) {
+            let _ = screen.seen.remove(old.id)
+        }
+    }
+    if requests.is_empty() || screen.approvals.is_empty() || requests[0] != screen.approvals[0] {
+        screen.approval_offset = 0
+        screen.approval_next = 0
+    }
+    screen.approvals = move requests
+    screen.stale = true
+    cards_differ(mut screen)
+}
+
+/// The models in use and the ones on offer.
+pub fn Screen.set_settings(mut screen: Screen, settings: ModelSettings) {
+    screen.settings = settings.clone()
+    screen.version += 1
+}
+
+/// The agent whose prompts are open.
+pub fn Screen.prompted_agent(screen: Screen) -> Option<str> {
+    if screen.view is .Prompt { agent } { .Some(agent.clone()) } else { .None }
+}
+
+/// What the station gave to that agent.
+pub fn Screen.set_prompts(mut screen: Screen, move prompts: AgentPrompts) {
+    screen.prompts = move prompts
+    screen.version += 1
+}
+
+/// What the operator did since the last call, in order.
+pub fn Screen.take_events(mut screen: Screen) -> Vec<Event> { std.mem.take(mut screen.events) }
+
+/// The station refused this event. Unsent text returns to the draft, before
+/// anything typed since and after what an earlier refusal brought back.
+pub fn Screen.failed(mut screen: Screen, event: Event, message: str) {
+    if event is .Approve { id, revision } {
+        open_view(mut screen, .Review { id: id.clone(), revision: revision.clone() })
+    } else if event is .RequestChanges { id, revision, text } {
+        open_view(mut screen, .Feedback { id: id.clone(), revision: revision.clone() })
+        screen.draft = Draft.new(text)
+    }
+    if event is .Copy { .. } { screen.selection = .None }
+    screen.error = message.clone()
+    screen.version += 1
+    if screen.view is .Feedback { .. } { return }
+    let text = match event {
+        .SubmitImage { text, task, images } => {
+            screen.images = images.clone()
+            screen.task = task.clone()
+            text.clone()
+        },
+        .Submit { text } => text.clone(),
+        .FollowUp { task, text } => {
+            if screen.restored == 0 { screen.task = .Some(task.clone()) }
+            text.clone()
+        },
+        .Answer { seq, text } => {
+            if screen.restored == 0 { screen.question = .Some(seq) }
+            text.clone()
+        },
+        _ => return,
+    }
+    let before: str = screen.draft.text[0..screen.restored].clone()
+    let rest: str = screen.draft.text[screen.restored..screen.draft.text.len()].clone()
+    let gap = if rest.is_empty() { "" } else { "\n" }
+    let lead = if before.is_empty() || before.ends_with("\n") { "" } else { "\n" }
+    let joined = "$before$lead$text$gap"
+    screen.restored = joined.len()
+    screen.draft = Draft.new("$joined$rest")
+}
+
+priv fn detach(mut screen: Screen) {
+    screen.task = .None
+    screen.question = .None
+}
+
+priv fn arrive(mut screen: Screen) {
+    screen.follow = in_chat(screen)
+    screen.error = ""
+    screen.expanded = Set.new()
+    screen.stale = true
+    screen.version += 1
+    clear_focus(mut screen)
+}
+
+priv fn open_view(mut screen: Screen, view: View) {
+    if view != screen.view {
+        screen.history.push(Place { view: screen.view.clone(), offset: screen.offset })
+        show(mut screen, view)
+    }
+    screen.offset = 0
+    arrive(mut screen)
+}
+
+priv fn go_back(mut screen: Screen) {
+    if in_chat(screen) && !screen.draft.text.is_empty() {
+        screen.draft.clear()
+        screen.error = ""
+        return
+    }
+    let home: View = if screen.managed { .Owner } else { .Overview }
+    if screen.history.is_empty() && screen.view == home { return }
+    if in_chat(screen) { detach(mut screen) }
+    let place = screen.history.pop() ?? Place { view: move home, offset: 0 }
+    show(mut screen, place.view)
+    screen.offset = place.offset
+    arrive(mut screen)
+}
+
+priv fn go_to_chat(mut screen: Screen) {
+    if in_chat(screen) { return }
+    while screen.history.len() > 0 && !(screen.history[screen.history.len() - 1].view is .Owner) { let _ = screen.history.try_pop() }
+    if screen.history.is_empty() && !screen.managed { return }
+    go_back(mut screen)
+}
+
+/// The operator's last message, when the Dispatcher could not tell which task
+/// it was for and asked to send it again.
+priv fn held_update(data: Data) -> str {
+    let own: Option<u64> = .None
+    let reply: Option<u64> = .None
+    for i in 0..data.chat.len() {
+        if data.chat[i].sender == OPERATOR { own = .Some(i) } else { reply = .Some(i) }
+    }
+    if own is .Some(a) && reply is .Some(b) && b > a && data.chat[a].body.len() <= MAX_DRAFT {
+        let seq = data.chat[a].seq
+        let request = data.chat[b].request
+        if request == "update-clarify-$seq" || request == "update-held-$seq" { return data.chat[a].body.clone() }
+    }
+    ""
+}
+
+priv fn select_task(mut screen: Screen, id: Option<str>) {
+    if id is .Some(task) {
+        let known = false
+        for row in screen.data.tasks {
+            if row.id == task { known = true }
+        }
+        if !known { return }
+        if screen.draft.text.is_empty() { screen.draft = Draft.new(held_update(screen.data)) }
+    }
+    go_to_chat(mut screen)
+    screen.task = id.clone()
+    screen.question = .None
+    screen.error = ""
+}
+
+priv fn attach_question(mut screen: Screen, seq: u64) {
+    if screen.data.question(seq).is_none() { return }
+    go_to_chat(mut screen)
+    screen.question = .Some(seq)
+    screen.task = .None
+    screen.error = ""
+}
+
+priv fn toggle(mut set: Set<u64>, id: u64) {
+    if !set.remove(id) { let _ = set.insert(id) }
+}
+
+priv fn activate(mut screen: Screen, target: Target) {
+    clear_focus(mut screen)
+    match target {
+        .Open { view } => open_view(mut screen, view),
+        .Back => go_back(mut screen),
+        .Message { seq } => {
+            toggle(mut screen.expanded, seq)
+            screen.version += 1
+        },
+        .Task { id } => select_task(mut screen, id),
+        .Reply { seq } => attach_question(mut screen, seq),
+        .Question { seq } => open_view(mut screen, .Question { seq }),
+        .Choice { seq, choice } => {
+            go_to_chat(mut screen)
+            if screen.question == .Some(seq) { screen.question = .None }
+            screen.events.push(.Choose { seq, choice: choice.clone() })
+            screen.error = ""
+            screen.follow = true
+            screen.stale = true
+        },
+        .Decision { id, allow } => {
+            screen.events.push(.Decide { id, allow })
+            screen.error = ""
+        },
+        .Fold { .. } => {
+            screen.approval_offset = screen.approval_next
+            cards_differ(mut screen)
+        },
+        .Approvals { .. } => {
+            if !in_chat(screen) { go_to_chat(mut screen) }
+        },
+        .Approve { id, revision } => {
+            screen.events.push(.Approve { id: id.clone(), revision: revision.clone() })
+            go_back(mut screen)
+        },
+        .Archive => {
+            screen.events.push(.ArchiveFinished)
+            open_view(mut screen, .Owner)
+        },
+        .Model { role, provider, id } => {
+            screen.events.push(.SelectModel { role: role.clone(), provider: provider.clone(), id: id.clone() })
+            screen.error = ""
+            // Stay on the row, so that the mark next to it is seen to move.
+            screen.focus = .Some(target.clone())
+            screen.version += 1
+        },
+        .Limit { archived, value } => {
+            screen.events.push(.SetLimit { archived, value })
+            screen.error = ""
+            screen.focus = .Some(target.clone())
+            screen.version += 1
+        },
+    }
+}
+
+/// Whether the rows of `target` are on screen: all of them for a button, so
+/// that its label is never cut, and any of them for a link.
+priv fn on_screen(screen: Screen, target: Target) -> bool {
+    for row in screen.approval_rows {
+        if row.target == .Some(target.clone()) { return true }
+    }
+    let inside: u64 = 0
+    let total: u64 = 0
+    for i in 0..screen.body.len() {
+        if screen.body[i].target is .Some(other) && other == target {
+            total += 1
+            if i >= screen.offset && i < screen.offset + screen.page { inside += 1 }
+        }
+    }
+    if binding(target) { total > 0 && inside == total } else { inside > 0 }
+}
+
+priv fn focus_next(mut screen: Screen, targets: Vec<Target>) -> bool {
+    if targets.is_empty() { return false }
+    let next: u64 = 0
+    if screen.focus is .Some(old) {
+        for i in 0..targets.len() {
+            if targets[i] == old { next = (i + 1) % targets.len() }
+        }
+    }
+    screen.focus = .Some(targets[next].clone())
+    screen.focus_drawn = false
+    screen.focus_ready = false
+    true
+}
+
+priv fn chat_completion(screen: Screen) -> Option<(u64, str)> {
+    if !in_chat(screen) || screen.height < 6 || screen.focus.is_some() || !screen.error.is_empty() {
+        return .None
+    }
+    screen.draft.completion(screen.data.agents)
+}
+
+priv fn chat_tab(mut screen: Screen) {
+    let targets: Vec<Target> = []
+    for row in screen.approval_rows {
+        if row.target is .Some(target) && (binding(target) || target is .Fold { .. }) {
+            if !screen.armed {
+                clear_focus(mut screen)
+                screen.dropped = true
+                return
+            }
+            targets.push(target.clone())
+        }
+    }
+    for i in screen.offset..std.num.min(screen.offset + screen.page, screen.body.len()) {
+        let .Some(target) = screen.body[i].target.clone() else { continue }
+        if binding(target) && !screen.armed {
+            // The buttons are not live yet. The Enter that follows is meant for
+            // one of them, not for the draft.
+            clear_focus(mut screen)
+            screen.dropped = true
+            return
+        }
+        let wanted = binding(target) || target is .Fold { .. } || target is .Reply { .. } || target is .Message { .. }
+        if wanted && !targets.contains(target) && on_screen(screen, target) { targets.push(move target) }
+    }
+    let _ = focus_next(mut screen, targets)
+}
+
+priv fn list_tab(mut screen: Screen) {
+    let targets: Vec<Target> = []
+    for row in screen.body {
+        if row.target is .Some(target) && !targets.contains(target) { targets.push(target.clone()) }
+    }
+    if !focus_next(mut screen, targets) { return }
+    for i in 0..screen.body.len() {
+        if screen.body[i].target == screen.focus {
+            if i < screen.offset {
+                screen.offset = i
+            } else if i >= screen.offset + screen.page {
+                screen.offset = i + 1 - std.num.max<u64>(screen.page, 1)
+            }
+            return
+        }
+    }
+}
+
+priv fn last_offset(screen: Screen) -> u64 { screen.body.len() - std.num.min(screen.body.len(), std.num.max<u64>(screen.page, 1)) }
+
+priv fn scroll(mut screen: Screen, to: u64) {
+    let last = last_offset(screen)
+    screen.offset = std.num.min(to, last)
+    screen.follow = in_chat(screen) && screen.offset == last
+    clear_focus(mut screen)
+}
+
+/// Whether the key moved the view.
+priv fn scroll_key(mut screen: Screen, code: bus_station.dashboard_keys.Code) -> bool {
+    let page = std.num.max<u64>(screen.page, 1)
+    let at = screen.offset
+    match code {
+        .Up => scroll(mut screen, at - std.num.min<u64>(at, 1)),
+        .Down => scroll(mut screen, at + 1),
+        .PageUp => scroll(mut screen, at - std.num.min(at, page)),
+        .PageDown => scroll(mut screen, at + page),
+        .Home => scroll(mut screen, 0),
+        .End => scroll(mut screen, screen.body.len()),
+        _ => return false,
+    }
+    true
+}
+
+pub fn Screen.attach_image(mut screen: Screen, image: str) {
+    if screen.images.len() >= 5 {
+        screen.failed(.PasteImage, "Up to five images per message")
+        return
+    }
+    screen.images.push(image.clone())
+    screen.error = ""
+    screen.version += 1
+}
+
+priv fn submit(mut screen: Screen) {
+    let text = screen.draft.text.clone()
+    let image_ready = in_chat(screen) && screen.question.is_none() && !screen.images.is_empty()
+    if text.trim().is_empty() && !image_ready { return }
+    if screen.view.clone() is .Feedback { id, revision } {
+        screen.events.push(.RequestChanges { id, revision, text })
+        screen.draft.clear()
+        // The preview is out of date now; go straight to the list.
+        let _ = screen.history.try_pop()
+        go_back(mut screen)
+        return
+    }
+    if screen.question is .Some(seq) {
+        // An answer to a closed question stays in the draft instead of going to chat.
+        if screen.data.question(seq).is_none() { return }
+        screen.events.push(.Answer { seq, text })
+    } else if image_ready {
+        screen.events.push(.SubmitImage { text, task: screen.task.clone(), images: std.mem.take(mut screen.images) })
+    } else if screen.task is .Some(task) {
+        screen.events.push(.FollowUp { task: task.clone(), text })
+    } else {
+        screen.events.push(.Submit { text })
+    }
+    screen.draft.clear()
+    detach(mut screen)
+    screen.error = ""
+    screen.follow = true
+    screen.expanded = Set.new()
+    screen.stale = true
+    screen.version += 1
+}
+
+priv fn edit(mut screen: Screen, key: bus_station.dashboard_keys.Key) {
+    if scroll_key(mut screen, key.code) { return }
+    match key.code {
+        .Enter => submit(mut screen),
+        .Esc => {
+            if !screen.draft.text.is_empty() || (in_chat(screen) && !screen.images.is_empty()) {
+                screen.draft.clear()
+                if in_chat(screen) { screen.images.clear() }
+            } else if in_chat(screen) && (screen.task.is_some() || screen.question.is_some()) {
+                detach(mut screen)
+            } else {
+                go_back(mut screen)
+            }
+            screen.error = ""
+        },
+        .Left => screen.draft.left(),
+        .Right => screen.draft.right(),
+        .Backspace => screen.draft.backspace(),
+        .Delete => screen.draft.delete(),
+        .Char(c) => {
+            if key.ctrl {
+                match c {
+                    'd' => if screen.draft.text.is_empty() { screen.events.push(.Quit) },
+                    'h' => screen.draft.backspace(),
+                    'j' => submit(mut screen),
+                    'u' => {
+                        screen.draft.clear()
+                        if in_chat(screen) { screen.images.clear() }
+                    },
+                    'v' if screen.managed && in_chat(screen) && screen.question.is_none() => screen.events.push(.PasteImage),
+                    _ => {},
+                }
+                return
+            }
+            if std.text.Char.check(c) is .Some(char) && (c < 127 || c > 0x9f) {
+                let text = ""
+                std.text.push_char(mut text, char)
+                screen.draft.insert(text)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn browse(mut screen: Screen, key: bus_station.dashboard_keys.Key) {
+    if key.code is .Home {
+        screen.expanded = Set.new()
+        screen.stale = true
+        screen.version += 1
+    }
+    if scroll_key(mut screen, key.code) { return }
+    match key.code {
+        .Tab => list_tab(mut screen),
+        .Enter => {
+            let chosen = screen.focus.clone()
+            // A review or a question needs an explicit choice.
+            let explicit = screen.view is .Review { .. } || screen.view is .Question { .. }
+            for i in screen.offset..std.num.min(screen.offset + screen.page, screen.body.len()) {
+                if chosen.is_none() && !explicit && !(screen.body[i].target == .Some(.Archive)) { chosen = screen.body[i].target.clone() }
+            }
+            if chosen is .Some(target) && (!binding(target) || screen.focus_ready) { activate(mut screen, target) }
+        },
+        .Esc => go_back(mut screen),
+        .Char(c) => {
+            if c == 'q' && !key.ctrl { screen.events.push(.Quit) }
+            if c == 's' && !key.ctrl && screen.view is .Overview && screen.managed { open_view(mut screen, .Settings) }
+        },
+        _ => {},
+    }
+}
+
+/// The view behind a Command and Shift chord, or an unadvertised Ctrl key.
+priv fn chord(screen: Screen, key: bus_station.dashboard_keys.Key) -> Option<Target> {
+    let .Char(c) = key.code else { return .None }
+    if key.command {
+        if !key.shift || key.ctrl || key.alt { return .None }
+        return match c {
+            'a' | 'A' => .Some(.Open { view: .Agents }),
+            'b' | 'B' => .Some(.Back),
+            'l' | 'L' if screen.managed => .Some(.Open { view: .Tasks }),
+            'r' | 'R' if screen.managed => .Some(.Open { view: .Reviews }),
+            'u' | 'U' if screen.managed => .Some(.Open { view: .Questions }),
+            's' | 'S' if screen.managed => .Some(.Open { view: .Settings }),
+            'p' | 'P' if !screen.approvals.is_empty() => .Some(.Approvals { id: .None }),
+            _ => .None,
+        }
+    }
+    if !key.ctrl || !screen.managed || !(in_chat(screen) || screen.view is .Overview) { return .None }
+    match c {
+        't' if in_chat(screen) => .Some(.Open { view: .Tasks }),
+        'a' => .Some(.Open { view: .Agents }),
+        'r' => .Some(.Open { view: .Reviews }),
+        _ => .None,
+    }
+}
+
+priv fn press(mut screen: Screen, key: bus_station.dashboard_keys.Key) {
+    let dropped = std.mem.replace(mut screen.dropped, false)
+    if key.shift && key.code is .Enter {
+        if !key.command && !key.ctrl && !key.alt && composing(screen) {
+            clear_focus(mut screen)
+            screen.draft.insert("\n")
+        }
+        return
+    }
+    if dropped && key.code is .Enter { return }
+    let quit = key.command && key.shift && !key.ctrl && !key.alt && (key.code == .Char(120) || key.code == .Char(88))
+    if quit || (key.ctrl && key.code == .Char(99)) {
+        screen.events.push(.Quit)
+        return
+    }
+    if chord(screen, key) is .Some(target) {
+        activate(mut screen, target)
+        return
+    }
+    // An unknown Command chord must not type a letter or act as a plain key.
+    if key.command && !(key.code is .Enter) { return }
+    if !composing(screen) {
+        browse(mut screen, key)
+        return
+    }
+    if key.code is .Tab {
+        if in_chat(screen) && !key.shift && !key.alt && !key.ctrl {
+            if chat_completion(screen) is .Some((start, name)) {
+                screen.draft.complete(start, name)
+            } else {
+                chat_tab(mut screen)
+            }
+        }
+        return
+    }
+    if key.code is .Enter && !key.command && screen.focus.clone() is .Some(target) {
+        // A button needs its focus drawn, then a moment without input.
+        if !binding(target) || screen.focus_ready { activate(mut screen, target) }
+        return
+    }
+    clear_focus(mut screen)
+    edit(mut screen, key)
+}
+
+priv fn row_target(rows: Vec<Row>, at: u64) -> Option<Target> { if at < rows.len() { rows[at].target.clone() } else { .None } }
+
+priv fn click(mut screen: Screen, x: u64, y: u64, now: u64) {
+    screen.dropped = false
+    if screen.moved { return }
+    let left = if screen.side > 0 { screen.side + 3 } else { 0 }
+    if screen.notice_row is .Some(start) && y >= start && y - start < screen.approval_rows.len() && (left == 0 || x < screen.side) {
+        if screen.armed && now >= screen.click_after && row_target(screen.approval_rows, y - start) is .Some(target) {
+            activate(mut screen, target)
+        }
+        return
+    }
+    let target: Option<Target> = if screen.settings_row == .Some(y) && (left == 0 || x < screen.side) {
+        .Some(.Open { view: .Settings })
+    } else if left > 0 && x < screen.side {
+        row_target(screen.board, y)
+    } else if x < left {
+        .None
+    } else if y < screen.head {
+        row_target(screen.header, y)
+    } else if y < screen.head + screen.page {
+        row_target(screen.body, screen.offset + y - screen.head)
+    } else {
+        .None
+    }
+    let .Some(chosen) = target else { return }
+    // A double click must not decide the card that took the place of another.
+    if binding(chosen) && (!screen.armed || now < screen.click_after || !on_screen(screen, chosen)) { return }
+    activate(mut screen, chosen)
+}
+
+pub fn Screen.input(mut screen: Screen, inputs: Vec<bus_station.dashboard_keys.Input>, now: u64) {
+    for input in inputs {
+        if input is .Quiet {
+            if !screen.cards_changed && !screen.blind && now >= screen.hold_until { screen.armed = true }
+            screen.focus_ready = screen.armed && screen.focus_drawn && screen.focus.is_some()
+            continue
+        }
+        screen.restored = 0
+        match input {
+            .Key { key } => if !selection_key(mut screen, key) { press(mut screen, key) },
+            .Paste { text } => if composing(screen) {
+                screen.selection = .None
+                screen.draft.insert(text)
+                clear_focus(mut screen)
+                screen.dropped = false
+            },
+            .Click { x, y } => if !select_from(mut screen, x, y) { click(mut screen, x, y, now) },
+            .Drag { x, y } => drag(mut screen, x, y),
+            .Release { x, y } => release(mut screen, x, y),
+            .Wheel { up, x } => if screen.side == 0 || x >= screen.side + 3 {
+                let at = screen.offset
+                scroll(mut screen, if up { at - std.num.min<u64>(at, 3) } else { at + 3 })
+            },
+            _ => screen.events.push(.Quit),
+        }
+        screen.moved = true
+    }
+}
+
+/// Fit the layout to the terminal: the board beside the chat when there is
+/// room, otherwise above it.
+priv fn measure(mut screen: Screen, cols: u64, lines: u64) {
+    // Without a known size nothing can be decided: a card may be cut off.
+    screen.blind = cols == 0 || lines == 0
+    if screen.blind { screen.armed = false }
+    let full_width = std.num.min(if screen.blind { 79 } else { std.num.max<u64>(cols - 1, 1) }, MAX_SIDE)
+    let height = std.num.min(if screen.blind { 24 } else { lines }, MAX_SIDE)
+    let side: u64 = 0
+    let board_rows: u64 = 0
+    if in_chat(screen) {
+        if full_width >= 107 && height >= 12 {
+            side = std.num.min<u64>(full_width * 2 / 5, 62)
+            board_rows = height - 1
+        } else if height >= 15 {
+            board_rows = std.num.max<u64>(height / 2, 9)
+        } else {
+            board_rows = std.num.max<u64>(height - std.num.min<u64>(height, 5), 1)
+        }
+    }
+    let width = if side > 0 { full_width - side - 3 } else { full_width }
+    if width != screen.width || height != screen.height || side != screen.side || board_rows != screen.board_rows {
+        // Other line breaks make other parts, so reading a card starts over.
+        if width != screen.width { screen.seen = Map.new() }
+        screen.width = width
+        screen.height = height
+        screen.side = side
+        screen.board_rows = board_rows
+        screen.version += 1
+    }
+}
+
+priv fn board_width(screen: Screen) -> u64 { if screen.side > 0 { screen.side } else { screen.width } }
+
+priv fn plan(screen: Screen) -> Request {
+    let expanded: Vec<u64> = []
+    for seq in screen.expanded.items_view() { expanded.push(seq) }
+    Request {
+        view: screen.view.clone(), expanded: move expanded, width: screen.width, height: screen.height,
+        board_width: board_width(screen), board_rows: screen.board_rows - (if screen.side > 0 && !screen.approvals.is_empty() { 1 } else { 0 }), endpoint: screen.endpoint.clone(),
+        snapshot: screen.snapshot.clone(),
+    }
+}
+
+priv fn build(mut screen: Screen) {
+    let request = plan(screen)
+    if screen.view.host_only() {
+        let (header, body) = host_view(screen.data, screen.settings, screen.prompts, screen.view, screen.width, screen.height)
+        header.truncate(screen.height)
+        screen.header = move header
+        screen.body = move body
+        screen.board = []
+        if !screen.error.is_empty() && (screen.view is .Models { .. } || screen.view is .Limits { .. }) {
+            let failed = wrap("${if screen.view is .Models { .. } { "Model not" } else { "Not" }} saved: ${full(screen.error)}", screen.width, .None, .Some(.Yellow))
+            failed.append_move(std.mem.take(mut screen.body))
+            screen.body = move failed
+        }
+        return
+    }
+    let shown = draw(request)
+    let board = shown.board.clone()
+    screen.header = if screen.side > 0 { [] } else { std.mem.take(mut board) }
+    screen.header.append_cloned(shown.header)
+    screen.board = move board
+    screen.body = []
+    if !in_chat(screen) {
+        if screen.managed && screen.view is .Agents {
+            screen.body.push(single("  Archive finished agents", screen.width, .Some(.Archive), .Some(.Cyan)))
+        }
+        screen.body.append_cloned(shown.body)
+        return
+    }
+    let placed: Set<u64> = Set.new()
+    for row in shown.body {
+        if row.target is .Some(target) && target is .Question { seq } {
+            if screen.data.question(seq) is .Some(question) && placed.insert(seq) {
+                screen.body.append_move(question_rows(screen.data, question, screen.width))
+            }
+        } else {
+            screen.body.push(row.clone())
+        }
+    }
+    // A question must never be missing because the chat rows left it out.
+    for at in 0..screen.data.questions.len() {
+        let question = screen.data.questions[screen.data.questions.len() - 1 - at]
+        if placed.insert(question.seq) {
+            screen.body.push(Row { text: "" })
+            screen.body.append_move(question_rows(screen.data, question, screen.width))
+        }
+    }
+
+}
+
+priv fn find_sought(mut screen: Screen) {
+    let .Some(wanted) = std.mem.replace(mut screen.seek, .None) else { return }
+    let start: Option<u64> = .None
+    let end: u64 = 0
+    for i in 0..screen.body.len() {
+        if screen.body[i].target is .Some(found) && found == wanted {
+            if start.is_none() { start = .Some(i) }
+            end = i + 1
+        }
+    }
+    let .Some(first) = start else { return }
+    // Show it from its heading, or its buttons if it is taller than the page.
+    let last = last_offset(screen)
+    screen.offset = std.num.min(std.num.max(first, end - std.num.min(end, screen.page)), last)
+    screen.follow = screen.offset == last
+}
+
+/// The line above the draft.
+priv fn chat_hint(screen: Screen) -> (str, Tone) {
+    if screen.focus is .Some(target) && target is .Decision { id, allow } {
+        for request in screen.approvals {
+            if request.id == id {
+                let call = "${visible(request.tool, 80)} for ${visible(request.agent, 80)}"
+                return (if allow { "Enter allows $call once" } else { "Enter denies $call" }, .Yellow)
+            }
+        }
+    }
+    if screen.selection is .Some(selection) && selection.moved && !selection.held { return ("Copied", .Green) }
+    if !screen.error.is_empty() { return ("Not sent: ${visible(screen.error, 200)}", .Yellow) }
+    if screen.view is .Feedback { .. } { return ("Enter sends feedback · Esc cancels", .Dark) }
+    if screen.question is .Some(seq) {
+        let .Some(question) = screen.data.question(seq) else {
+            return ("That question is closed; nothing is sent · Esc clears, then detaches", .Yellow)
+        }
+        let title = screen.data.title(question.task)
+        return ("Answering: ${visible(if title.is_empty() { "This task" } else { title }, 100)} · Esc detaches", .Yellow)
+    }
+    if !screen.images.is_empty() { return ("${image_markers(screen.images.len())} · Enter send · Ctrl+V add", .Cyan) }
+    if screen.task is .Some(task) { return ("Updating task: ${visible(screen.data.title(task), 100)} · Esc detaches", .Magenta) }
+    let hint = if !screen.follow {
+        "End latest · Enter send"
+    } else if !screen.draft.text.is_empty() {
+        "Enter send · ⇧Return newline · Esc cancel"
+    } else {
+        "Enter send · Ctrl+V image"
+    }
+    (hint, .Dark)
+}
+
+priv fn list_hint(screen: Screen) -> str {
+    if screen.view is .Settings || screen.view is .Models { .. } || screen.view is .Limits { .. } { return "↑↓ scroll · Tab/Enter · Esc back" }
+    if !screen.error.is_empty() { return "Could not send: ${visible(screen.error, 200)}" }
+    let state = if screen.offset == 0 && screen.expanded.is_empty() { "LIVE" } else { "PAUSED" }
+    "$state · ${screen.offset + 1}/${std.num.max<u64>(screen.body.len(), 1)} · ↑↓ wheel · click/Enter · Tab select · Esc back · Home live · ⌘⇧X quit"
+}
+
+priv fn put(mut out: str, x: u64, y: u64, row: Row, color: bool, focused: bool) {
+    out.push("\x1b[${y + 1};${x + 1}H${paint(row, color, focused)}")
+}
+
+priv fn Screen.dispatcher_model(screen: Screen) -> str {
+    if screen.settings.roles.is_empty() { "" } else { screen.settings.roles[0].model.label.clone() }
+}
+
+/// The whole window as terminal output. Write the result before the next `input`.
+pub fn Screen.draw(mut screen: Screen, cols: u64, lines: u64, now: u64) -> str {
+    measure(mut screen, cols, lines)
+    if screen.built != screen.version {
+        let marked = selected_rows(screen)
+        build(mut screen)
+        if selected_rows(screen) != marked { screen.selection = .None }
+        screen.built = screen.version
+    }
+    let chat = in_chat(screen)
+    let height = screen.height
+    let left = if screen.side > 0 { screen.side + 3 } else { 0 }
+    let typing = composing(screen)
+    let hinted = typing && height >= 6
+    let wide = screen.width >= 12
+    let (prefix, tone): (str, Tone) = if !chat {
+        (if screen.width >= 18 { "Feedback › " } else { "Note › " }, .Cyan)
+    } else if screen.question.is_some() {
+        (if wide { "Answer › " } else { "› " }, .Yellow)
+    } else if screen.task.is_some() {
+        (if wide { "Update › " } else { "› " }, .Magenta)
+    } else {
+        (if screen.width >= 25 { "To dispatcher › " } else if wide { "Send › " } else { "› " }, .Cyan)
+    }
+    let draft_limit = if height >= 10 { 4 } else { 1 }
+    let suggestion = if typing && chat_completion(screen) is .Some((start, name)) {
+        let typed = screen.draft.caret - start
+        full(name[typed..name.len()])
+    } else { "" }
+    let (draft_rows, caret_row, caret_col) = screen.draft.rows(screen.width, prefix, tone, draft_limit, suggestion)
+    // Only drawn when `hinted`, so it may fall outside a tiny window.
+    let hint_row = height - std.num.min(height, (if typing { draft_rows.len() } else { 0 }) + 1)
+    let footer: u64 = if typing { draft_rows.len() + (if hinted { 1 } else { 0 }) } else { 1 }
+    screen.settings_row = .None
+    screen.notice_row = .None
+    screen.approval_rows = []
+    if screen.managed && height >= 6 && (chat || screen.view is .Overview) {
+        let settings = height - (if left == 0 { footer + 1 } else { 1 })
+        screen.settings_row = .Some(settings)
+        if left == 0 { footer += 1 }
+        if !screen.approvals.is_empty() {
+            let request = screen.approvals[0]
+            let room = std.num.min(settings - std.num.min(settings, 1), 12)
+            let seen = screen.seen.lookup(request.id) ?? Set.new()
+            let (rows, next) = approval_panel(request, board_width(screen), room, screen.approval_offset,
+                mut seen, !screen.blind)
+            screen.seen.insert(request.id, move seen)
+            screen.approval_next = next
+            screen.notice_row = .Some(settings - rows.len())
+            if left == 0 { footer += rows.len() }
+            screen.approval_rows = move rows
+        }
+    }
+    screen.head = std.num.min(screen.header.len(), height - footer)
+    screen.page = height - footer - screen.head
+    let last = last_offset(screen)
+    // The text must not move away from under a drag.
+    let held = if screen.selection is .Some(selection) { selection.held } else { false }
+    screen.offset = if chat && screen.follow && !held { last } else { std.num.min(screen.offset, last) }
+    find_sought(mut screen)
+    if screen.focus is .Some(target) && !on_screen(screen, target) { drop_focus(mut screen) }
+
+    let color = screen.color
+    // Keep the cleared screen hidden until the whole frame is ready.
+    let out = "\x1b[?2026h\x1b[?25l\x1b[2J"
+    let settings = single("▸ Settings · ${visible(screen.dispatcher_model(), 80)} · ⌘⇧S", board_width(screen), .None, .Some(.Cyan))
+    if screen.settings_row is .Some(y) { put(mut out, 0, y, settings, color, false) }
+    if left > 0 {
+        let end = screen.notice_row ?? (height - 1)
+        for y in 0..std.num.min(screen.board.len(), end) { put(mut out, 0, y, screen.board[y], color, false) }
+    }
+    let buttons: Vec<(u64, Target)> = []
+    if screen.notice_row is .Some(start) {
+        for i in 0..screen.approval_rows.len() {
+            let row = screen.approval_rows[i]
+            if row.target is .Some(target) && binding(target) { buttons.push((start + i, target.clone())) }
+            put(mut out, 0, start + i, row, color, screen.focus.is_some() && row.target == screen.focus)
+        }
+    }
+    if left > 0 {
+        for y in 0..height { put(mut out, left - 2, y, single("│", 1, .None, .Some(.Dark)), color, false) }
+    }
+    for y in 0..screen.head {
+        put(mut out, left, y, screen.header[y], color, false)
+    }
+    for i in 0..std.num.min(screen.page, screen.body.len() - screen.offset) {
+        let row = screen.body[screen.offset + i]
+        if row.target is .Some(target) && binding(target) { buttons.push((screen.head + i, target.clone())) }
+        let focused = screen.focus.is_some() && row.target == screen.focus
+        out.push("\x1b[${screen.head + i + 1};${left + 1}H${paint_selected(screen, screen.offset + i, focused)}")
+    }
+    if buttons != screen.buttons {
+        screen.buttons = move buttons
+        screen.click_after = now + HOLD_NS
+    }
+
+    let status = if screen.status.is_empty() { "" } else { "${full(screen.status)} · " }
+    if hinted {
+        let (hint, tone) = chat_hint(screen)
+        put(mut out, left, hint_row, single("$status$hint", screen.width, .None, .Some(tone)), color, false)
+    }
+    if typing {
+        for i in 0..draft_rows.len() {
+            put(mut out, left, height - draft_rows.len() + i, draft_rows[i], color, false)
+        }
+        let row = height - draft_rows.len() + caret_row + 1
+        out.push("\x1b[$row;${left + caret_col + 1}H\x1b[?25h")
+    } else {
+        let tone: Tone = if !screen.error.is_empty() { .Yellow } else { .Dark }
+        let (hint, hint_tone) = if screen.focus is .Some(.Decision { .. }) { chat_hint(screen) } else { (list_hint(screen), tone) }
+        put(mut out, 0, height - 1, single("$status$hint", screen.width, .None, .Some(hint_tone)), color, false)
+    }
+    screen.focus_drawn = screen.focus.is_some()
+    screen.moved = false
+    if screen.cards_changed {
+        screen.cards_changed = false
+        screen.hold_until = now + HOLD_NS
+    }
+    out.push("\x1b[?2026l")
+    out
+}
+
+pub fn image_markers(count: u64) -> str {
+    let text = ""
+    for index in 0..count {
+        text.push(if index == 0 { "[image]" } else { " [image${index + 1}]" })
+    }
+    text
+}

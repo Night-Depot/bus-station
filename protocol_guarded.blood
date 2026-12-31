@@ -1,0 +1,194 @@
+/// Guarded replacement in an explicitly selected integration directory.
+namespace bus_station.protocol
+
+@derive(std.Json)
+priv struct EditArgs {
+    path: str,
+    generation: u64,
+    base_sha256: str,
+    content: str,
+}
+
+@derive(std.Json)
+priv struct EditResult {
+    path: str,
+    generation: u64,
+    sha256: str,
+}
+
+priv struct EditJob {
+    connection: http.ConnId,
+    token: str,
+    call: mcp.CallId,
+    args: EditArgs,
+}
+
+priv const MAX_EDIT: u64 = 1024 * 1024
+// POSIX openat flags for the supported Darwin and Linux hosts.
+priv const NO_FOLLOW: i32 = if std.os.linux() { 0x20000 } else { 0x100 }
+
+priv fn validate_edit(args: EditArgs) fails { bus_station.store.Error } {
+    if args.base_sha256.len() != 64 {
+        fail bus_station.store.Error { message: "invalid SHA-256" }
+    }
+    for i in 0..64 {
+        let ch = args.base_sha256.byte(i)
+        if !(std.text.is_ascii_digit(ch) || (ch >= 'a' && ch <= 'f')) {
+            fail bus_station.store.Error { message: "invalid SHA-256" }
+        }
+    }
+    if args.content.len() > MAX_EDIT {
+        fail bus_station.store.Error { message: "file size limit is 1 MiB" }
+    }
+}
+
+priv fn digest(data: [u8]) -> str {
+    let hash = std.crypto.sha256(data)
+    let text = std.bytes.Bytes.with_capacity(64)
+    for value in hash { text.push_hex(value.to_u64(), 2, .Lower) }
+    text.to_str() ?? ""
+}
+
+priv struct Version {
+    digest: str,
+    mode: u16,
+    device: u64,
+    inode: u64,
+}
+
+priv fn read_version(dir: std.os.DirFd, leaf: str) -> Version
+    needs { std.sys.Fs, std.os.Libc }
+    fails { std.os.Errno, std.sys.IoError, bus_station.store.Error } {
+    let fd = dir.open_at_bytes(leaf, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | NO_FOLLOW, 0)?
+    defer std.os.close_quiet(move fd)
+    let metadata = std.sys.Fs.stat_fd(fd)?
+    if !(metadata.kind is .File) {
+        fail bus_station.store.Error { message: "symlink or non-regular target" }
+    }
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some_max(fd, mut bytes, 64 * 1024)? > 0 {}
+    std.bytes.validate_utf8(bytes) catch {
+        std.Malformed { .. } => fail bus_station.store.Error { message: "target is not UTF-8" },
+    }
+    Version {
+        digest: digest(bytes),
+        mode: metadata.mode,
+        device: metadata.dev,
+        inode: metadata.inode,
+    }
+}
+
+priv fn replace_leaf(dir: std.os.DirFd, leaf: str, normalized: str,
+    station: bus_station.store.Station, agent: str, args: EditArgs) -> EditResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { std.os.Errno, std.sys.IoError, bus_station.store.Error } {
+    let initial = read_version(dir, leaf)?
+    if initial.digest != args.base_sha256 {
+        fail bus_station.store.Error { message: "base file changed" }
+    }
+
+    // Exclusive creation and same-directory rename keep the replacement atomic.
+    let name = ".bus-station-${identifier()?}.tmp"
+    let tmp = dir.open_at_bytes(name, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | NO_FOLLOW, 0o600)?
+    let unlink_temporary = true
+    defer {
+        std.os.close_quiet(move tmp)
+        if unlink_temporary { dir.unlink_at(name, 0) ?? () }
+    }
+    std.sys.Fs.write_all(tmp, args.content)?
+    std.os.fchmod(tmp.borrow().raw_fd(), (initial.mode & 0o7777u16).to_u32())?
+    std.sys.Fs.sync(tmp, .Stable)?
+
+    let latest = read_version(dir, leaf)?
+    if latest.digest != initial.digest || latest.inode != initial.inode || latest.device != initial.device || latest.mode != initial.mode {
+        fail bus_station.store.Error { message: "base file changed" }
+    }
+    let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+    let _ = bus_station.store.guarded_path(station, agent, normalized, args.generation, now)?
+    dir.rename_at_bytes(name, dir, leaf)?
+    unlink_temporary = false
+    EditResult { path: normalized.clone(), generation: args.generation, sha256: digest(args.content) }
+}
+
+priv fn walk_edit(dir: std.os.DirFd, names: Vec<str>, position: u64, normalized: str,
+    station: bus_station.store.Station, agent: str, args: EditArgs) -> EditResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { std.os.Errno, std.sys.IoError, bus_station.store.Error } {
+    if position + 1 == names.len() {
+        return replace_leaf(dir, names[position], normalized, station, agent, args)?
+    }
+    let child = dir.open_dir_at_nofollow(names[position])?
+    defer std.os.DirFd.close_quiet(move child)
+    walk_edit(child, names, position + 1, normalized, station, agent, args)?
+}
+
+priv fn apply_edit(root: std.os.DirFd, station: bus_station.store.Station, agent: str, args: EditArgs) -> EditResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { std.os.Errno, std.sys.IoError, bus_station.store.Error } {
+    validate_edit(args)?
+    let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+    let normalized = bus_station.store.guarded_path(station, agent, args.path, args.generation, now)?
+    if normalized.len() > 4096 { fail bus_station.store.Error { message: "integration path is too long" } }
+    walk_edit(root, normalized.split("/"), 0, normalized, station, agent, args)?
+}
+
+priv fn guarded_result(root: std.os.DirFd, station: bus_station.store.Station, agent: str, args: EditArgs) -> mcp.Tool.Result
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    try {
+        mcp.Tool.Result.structured(apply_edit(root, station, agent, args)?)?
+    } catch {
+        bus_station.store.Error { message } => mcp.Tool.Result.error(message),
+        std.sys.IoError { .. } => mcp.Tool.Result.error("integration file I/O failed"),
+        std.os.Errno { .. } => mcp.Tool.Result.error("symlink, inaccessible file, or integration file I/O failed"),
+        mcp.Error { message, .. } => mcp.Tool.Result.error(message),
+    }
+}
+
+priv fn queue_edit(mut app: StationApp, mut session: Session, token: str,
+    connection: http.ConnId, call: mcp.Tool.Call) -> bool {
+    if !app.integration_enabled {
+        let _ = session.mcp.reply_tool(call.id, mcp.Tool.Result.error("integration gate disabled"))
+        return false
+    }
+    let args = call.decode<EditArgs>() catch {
+        std.json.Bad { .. } => {
+            let _ = session.mcp.reply_tool(call.id, mcp.Tool.Result.error("invalid file-edit arguments"))
+            return false
+        },
+    }
+    app.edits.push(EditJob { connection, token: token.clone(), call: call.id, args: move args })
+    true
+}
+
+priv fn run_edits(mut app: StationApp, root: std.os.DirFd)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    for job in app.edits {
+        if app.sessions.remove(job.token) is .Some(session) {
+            let result = guarded_result(root, app.station, session.agent, job.args)
+            let status = session.mcp.reply_tool(job.call, move result)
+            let text = if status is .Queued { outbound(mut session.mcp) } else { "" }
+            app.edit_results.push(bus_station.transport.Delivery { connection: job.connection, data: text })
+            app.sessions.insert(job.token.clone(), move session)
+        }
+    }
+    app.edits.clear()
+}
+
+pub fn serve_integration(port: u16, root_path: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno } {
+    let integration = std.os.DirFd.open_dir_nofollow(std.path.resolve(root_path)?)?
+    defer std.os.DirFd.close_quiet(move integration)
+    let listener = bus_station.transport.listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let actual = std.sys.Net.local_port(listener)?
+    let app = StationApp.with_runtime_ids()?
+    app.integration_enabled = true
+    let host = bus_station.transport.Host.open(listener, move app)?
+    defer host.close()
+    std.sys.Stdio.write_out("Bus Station listening on http://127.0.0.1:$actual\n")?
+    while !std.tasks.scope_cancelled() {
+        host.turn()?
+        run_edits(mut host.server.app, integration)
+    }
+}

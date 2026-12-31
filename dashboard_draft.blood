@@ -1,0 +1,178 @@
+/// The line editor under the chat.
+namespace bus_station.dashboard
+
+priv const MAX_DRAFT: u64 = 4000
+
+@derive(std.Json)
+pub struct Draft {
+    pub text: str,
+    /// Byte offset, always between two whole characters.
+    caret: u64,
+}
+
+pub fn Draft.new(text: str) -> Draft { Draft { text: text.clone(), caret: text.len() } }
+
+priv fn boundary_before(text: str, at: u64) -> u64 {
+    let found: u64 = 0
+    let next: u64 = 0
+    while next < at {
+        found = next
+        next = std.text.next_grapheme(text, next)
+    }
+    found
+}
+
+/// The first boundary at or after `at`: an edit can join two characters.
+priv fn boundary_from(text: str, at: u64) -> u64 {
+    let found: u64 = 0
+    while found < at && found < text.len() { found = std.text.next_grapheme(text, found) }
+    found
+}
+
+pub fn Draft.clear(mut draft: Draft) {
+    draft.text = ""
+    draft.caret = 0
+}
+
+pub fn Draft.left(mut draft: Draft) { draft.caret = boundary_before(draft.text, draft.caret) }
+
+pub fn Draft.right(mut draft: Draft) {
+    if draft.caret < draft.text.len() { draft.caret = std.text.next_grapheme(draft.text, draft.caret) }
+}
+
+priv fn cut(mut draft: Draft, from: u64, to: u64) {
+    draft.text = "${draft.text[0..from]}${draft.text[to..draft.text.len()]}"
+    draft.caret = boundary_from(draft.text, from)
+}
+
+pub fn Draft.backspace(mut draft: Draft) {
+    let to = draft.caret
+    cut(mut draft, boundary_before(draft.text, to), to)
+}
+
+pub fn Draft.delete(mut draft: Draft) {
+    if draft.caret == draft.text.len() { return }
+    let from = draft.caret
+    cut(mut draft, from, std.text.next_grapheme(draft.text, from))
+}
+
+/// Insert whole characters only, up to the size limit.
+pub fn Draft.insert(mut draft: Draft, text: str) {
+    // A restored draft may already exceed the limit.
+    let available = MAX_DRAFT - std.num.min(draft.text.len(), MAX_DRAFT)
+    let end: u64 = 0
+    while end < text.len() {
+        let next = std.text.next_grapheme(text, end)
+        if next > available { break }
+        end = next
+    }
+    if end == 0 { return }
+    let at = draft.caret
+    draft.text = "${draft.text[0..at]}${text[0..end]}${draft.text[at..draft.text.len()]}"
+    draft.caret = boundary_from(draft.text, at + end)
+}
+
+priv fn identity_byte(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-'
+}
+
+/// Complete a partial agent name immediately before the caret.
+pub fn Draft.completion(draft: Draft, agents: Vec<Agent>) -> Option<(u64, str)> {
+    let end = draft.caret
+    if end < draft.text.len() && identity_byte(draft.text.byte(end)) { return .None }
+    let start = std.text.rskip_bytes(draft.text, end, { c => identity_byte(c) })
+    let start = std.text.skip_bytes(draft.text, start, { c => c == '_' || c == '.' || c == '-' })
+    if start == end { return .None }
+    let prefix = std.text.ascii_lower_str(draft.text[start..end].clone())
+    let room = MAX_DRAFT - std.num.min(draft.text.len(), MAX_DRAFT)
+    let name = ""
+    for agent in agents {
+        if agent.id == OPERATOR || agent.id.len() < prefix.len() { continue }
+        if !std.text.ascii_lower_str(agent.id).starts_with(prefix) { continue }
+        if agent.id == draft.text[start..end] { return .None }
+        if agent.id.len() - prefix.len() > room { continue }
+        if name.is_empty() || std.text.cmp(agent.id, name) == .Less { name = agent.id.clone() }
+    }
+    if name.is_empty() { .None } else { .Some((start, move name)) }
+}
+
+pub fn Draft.complete(mut draft: Draft, start: u64, name: str) {
+    let end = draft.caret
+    draft.text = "${draft.text[0..start]}$name${draft.text[end..draft.text.len()]}"
+    draft.caret = boundary_from(draft.text, start + name.len())
+}
+
+/// One row scrolled to keep the caret in sight, with an optional inline preview.
+pub fn Draft.window(draft: Draft, width: u64, prefix: str, tone: Tone, suggestion: str) -> (Row, u64) {
+    let cells = std.num.max<u64>(width, 1)
+    let line = if width_of(prefix) >= cells { clip(prefix, cells - 1) } else { prefix.clone() }
+    let lead = width_of(line)
+    let available = cells - lead
+    let shown: Vec<str> = []
+    let widths: Vec<u64> = []
+    let caret: u64 = 0
+    let at: u64 = 0
+    while at < draft.text.len() {
+        let next = std.text.next_grapheme(draft.text, at)
+        let piece = full(draft.text[at..next])
+        if at < draft.caret { caret += 1 }
+        widths.push(width_of(piece))
+        shown.push(move piece)
+        at = next
+    }
+    let end = caret
+    let right: u64 = 0
+    while end < shown.len() && right + widths[end] <= available / 2 {
+        right += widths[end]
+        end += 1
+    }
+    let start = caret
+    let left: u64 = 0
+    let limit = std.num.min<u64>(available - right, available - std.num.min<u64>(available, 1))
+    while start > 0 && left + widths[start - 1] <= limit {
+        start -= 1
+        left += widths[start]
+    }
+    while end < shown.len() && left + right + widths[end] <= available {
+        right += widths[end]
+        end += 1
+    }
+    let spans: Vec<Span> = []
+    let prefix_end = line.len()
+    if prefix_end > 0 { spans.push(Span { end: prefix_end, tone: .Some(tone) }) }
+    for i in start..caret { line.push(shown[i]) }
+    let preview = clip(suggestion, available - left - right)
+    if !preview.is_empty() {
+        if line.len() > prefix_end { spans.push(Span { end: line.len(), tone: .None }) }
+        line.push(preview)
+        spans.push(Span { end: line.len(), tone: .Some(.Dark) })
+    }
+    for i in caret..end { line.push(shown[i]) }
+    let styled = if spans.is_empty() { 0 } else { spans[spans.len() - 1].end }
+    if !spans.is_empty() && line.len() > styled { spans.push(Span { end: line.len(), tone: .None }) }
+    (Row { text: line, spans }, std.num.min(lead + left, cells - 1))
+}
+
+/// Show up to `limit` logical lines, keeping the caret's line in view.
+/// Lines after the first shown one are indented to start under its text.
+pub fn Draft.rows(draft: Draft, width: u64, prefix: str, tone: Tone, limit: u64, suggestion: str) -> (Vec<Row>, u64, u64) {
+    let lines = draft.text.split("\n")
+    let at: u64 = 0
+    let active: u64 = 0
+    while at + lines[active].len() < draft.caret {
+        at += lines[active].len() + 1
+        active += 1
+    }
+    let count = std.num.min(lines.len(), limit)
+    let start = std.num.min(active, lines.len() - count)
+    let indent = " ".repeat(std.num.min(width_of(prefix), std.num.max<u64>(width, 1) - 1))
+    let rows: Vec<Row> = []
+    let column: u64 = 0
+    for i in start..start + count {
+        let line = Draft { text: lines[i].clone(), caret: if i == active { draft.caret - at } else { 0 } }
+        let (shown, caret) = line.window(width, if i == start { prefix } else { indent }, tone, if i == active { suggestion } else { "" })
+        rows.push(shown)
+        if i == active { column = caret }
+    }
+    (rows, active - start, column)
+}

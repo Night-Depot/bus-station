@@ -1,0 +1,441 @@
+/// The live board: a short view of every section, alone or beside the chat.
+namespace bus_station.dashboard
+
+
+pub fn title_parts(title: str, tone: Option<Tone>) -> Vec<Part> {
+    let key = bus_station.store.task_title_reference(title) ?? ""
+    let rest: str = title[key.len()..title.len()].clone()
+    [part(key, .Some(.Key)), part(rest, tone)]
+}
+
+priv fn open(view: View) -> Option<Target> { .Some(.Open { view: view.clone() }) }
+
+pub fn age(now: f64, then: f64) -> str {
+    if then <= 0.0 { return "never" }
+    "${std.text.fmt_f64_fixed(if now > then { now - then } else { 0.0 }, 0)}s ago"
+}
+
+pub fn reroute(body: str) -> bool { body.trim_start().starts_with("REROUTE |") }
+
+/// Two heading lines: the station with its address, and the totals.
+pub fn heading(data: Data, endpoint: str, width: u64) -> Vec<Row> {
+    let online: u64 = 0
+    let active: u64 = 0
+    let total: u64 = 0
+    for agent in data.agents {
+        if agent.role == "operator" { continue }
+        total += 1
+        if agent.online { online += 1 }
+        if agent.active { active += 1 }
+    }
+    let address = if endpoint.is_empty() { "" } else { "  ·  ${visible(endpoint, 80)}" }
+    let rows = wrap("Bus Station  /  Live Board$address", width, .None, .Some(.Cyan))
+    rows.append_move(wrap(
+        "$online/$total online  •  $active active  •  ${data.locks.len()} active locks", width, .None, .None))
+    rows
+}
+
+priv struct Branch {
+    prefix: str,
+    index: u64,
+}
+
+priv fn grow(agents: Vec<Agent>, index: u64, prefix: str, below: str, mut seen: Set<u64>, mut out: Vec<Branch>) {
+    if !seen.insert(index) { return }
+    out.push(Branch { prefix: prefix.clone(), index })
+    let children: Vec<u64> = []
+    for i in 0..agents.len() {
+        if agents[i].role != "operator" && agents[i].parent == agents[index].id && !seen.contains(i) { children.push(i) }
+    }
+    for at in 0..children.len() {
+        let last = at + 1 == children.len()
+        grow(agents, children[at], "$below${if last { "└─ " } else { "├─ " }}", "$below${if last { "   " } else { "│  " }}", mut seen, mut out)
+    }
+}
+
+/// Every agent under its parent. A broken or circular parent makes a root.
+pub fn tree(agents: Vec<Agent>) -> Vec<Branch> {
+    let known: Set<str> = Set.new()
+    for agent in agents {
+        if agent.role != "operator" { let _ = known.insert(agent.id.clone()) }
+    }
+    let seen: Set<u64> = Set.new()
+    let out: Vec<Branch> = []
+    for i in 0..agents.len() {
+        if agents[i].role != "operator" && !known.contains(agents[i].parent) { grow(agents, i, "  ", "  ", mut seen, mut out) }
+    }
+    for i in 0..agents.len() {
+        if agents[i].role != "operator" { grow(agents, i, "  ", "  ", mut seen, mut out) }
+    }
+    out
+}
+
+pub fn managed_label(agent: Agent, prefix: str) -> (str, Tone) {
+    let (mark, tone): (str, Tone) = match agent.lifecycle {
+        "running" => ("●", .Green),
+        "queued" => ("◐", .Yellow),
+        "blocked" => ("! Blocked", .Yellow),
+        "done" => ("✓", .Green),
+        "stopped" => ("×", .Dark),
+        "idle" | "ready" => ("○", .Yellow),
+        _ => if agent.active { ("●", .Green) } else if agent.online { ("○", .Yellow) } else { ("×", .Dark) },
+    }
+    let role = if agent.role == "orchestrator" { "orch" } else { visible(agent.role, 20) }
+    ("$prefix${visible(agent.id, 80)} · $role $mark", tone)
+}
+
+pub fn manual_label(agent: Agent, now: f64) -> (str, Option<Tone>) {
+    let name = "${visible(agent.id, 80)}  (${visible(agent.role, 20)})"
+    if !agent.scope.is_empty() {
+        let state = if agent.lifecycle.is_empty() { "ready" } else { full(agent.lifecycle) }
+        let parent = if agent.parent.is_empty() { "" } else { " ← ${visible(agent.parent, 80)}" }
+        return ("  $name · $state$parent · ${visible(agent.scope, 256)}", .None)
+    }
+    let (state, tone): (str, Tone) =
+        if agent.active { ("ACTIVE ", .Green) } else if agent.online { ("IDLE   ", .Yellow) } else { ("OFFLINE", .Dark) }
+    ("  $state  $name  heartbeat ${age(now, agent.heartbeat)}  activity ${age(now, agent.activity)}", .Some(tone))
+}
+
+/// A managed lead with the task it owns, when there is room for the title.
+pub fn work_row(data: Data, agent: Agent, label: str, tone: Tone,
+    width: u64, target: Option<Target>) -> Option<Row> {
+    if !agent.managed || (agent.role != "manager" && agent.role != "orchestrator") ||
+        agent.lifecycle == "done" || agent.lifecycle == "stopped" {
+        return .None
+    }
+    let chosen: Option<u64> = .None
+    let count: u64 = 0
+    for i in 0..data.tasks.len() {
+        let task = data.tasks[i]
+        if task.owner != agent.id || (task.status != "assigned" && task.status != "started") { continue }
+        count += 1
+        if chosen.is_none() || task.id == agent.task { chosen = .Some(i) }
+    }
+    let .Some(at) = chosen else { return .None }
+    let more = if count > 1 { " +${count - 1}" } else { "" }
+    let divider = "  ·  "
+    let taken = width_of(label) + 5 + more.len()
+    if taken + 4 > width { return .None }
+    let title = clip(full(data.tasks[at].title), width - taken)
+    let parts: Vec<Part> = [part(label, .Some(tone)), part(divider, .Some(.Grey))]
+    parts.append_move(title_parts(title, .Some(task_tone(data.tasks[at].id))))
+    parts.push(part(more, .Some(.Grey)))
+    .Some(styled(parts, width, target))
+}
+
+pub fn lock_label(lock: Lock, now: f64) -> str {
+    let left = std.text.fmt_f64_fixed(std.f64.ceil(lock.expires - now), 0)
+    "  ${visible(lock.path, 160)}  ← ${visible(lock.owner, 80)}  · gen ${lock.generation} · ${left}s left"
+}
+
+pub struct Dialog {
+    pub first: str,
+    pub second: str,
+    pub count: u64,
+    pub unread: u64,
+    pub seq: u64,
+    pub created: f64,
+    pub reroute: bool,
+}
+
+/// Private messages by pair of agents, the latest pair first. The operator's
+/// own chat has its own view under a managed station.
+pub fn dialogs(data: Data) -> Vec<Dialog> {
+    let managed = data.managed()
+    let out: Vec<Dialog> = []
+    for message in data.private {
+        if managed && (message.sender == OPERATOR || message.recipient == OPERATOR) { continue }
+        let forward = std.text.cmp(message.sender, message.recipient) is .Less
+        let first = if forward { message.sender.clone() } else { message.recipient.clone() }
+        let second = if forward { message.recipient.clone() } else { message.sender.clone() }
+        let at: u64 = 0
+        while at < out.len() && (out[at].first != first || out[at].second != second) { at += 1 }
+        if at == out.len() {
+            out.push(Dialog { first, second, count: 0, unread: 0, seq: 0, created: 0.0, reroute: false })
+        }
+        out[at].count += 1
+        if !message.acknowledged { out[at].unread += 1 }
+        if reroute(message.body) { out[at].reroute = true }
+        if message.seq >= out[at].seq {
+            out[at].seq = message.seq
+            out[at].created = message.created
+        }
+    }
+    out.sort_by_key { row => std.u64.MAX - row.seq }
+    out
+}
+
+pub fn dialog_label(dialog: Dialog, managed: bool, now: f64) -> (str, Option<Tone>) {
+    let urgent = managed && dialog.reroute
+    let label = "  ▸ ${if urgent { "REROUTE · " } else { "" }}${visible(dialog.first, 80)} ↔ ${visible(dialog.second, 80)}  ·  ${dialog.count} messages  ·  ${dialog.unread} unacked  ·  ${age(now, dialog.created)}"
+    let tone: Option<Tone> = if dialog.unread > 0 || urgent { .Some(.Yellow) } else { .None }
+    (label, tone)
+}
+
+/// A heading and as many items as fit. Without room the heading alone leads to
+/// the full list, so no section disappears.
+priv fn section(mut out: Vec<Row>, title: str, items: Vec<Row>, width: u64, budget: u64,
+    limit: u64, view: View) {
+    let hidden = items.len() > std.num.min(budget, limit)
+    let available = budget - std.num.min<u64>(budget, 1)
+    let shown = if hidden { std.num.min(available, limit) } else { items.len() }
+    let label = if hidden && budget == 0 { "$title · See all" } else { title.clone() }
+    out.push(single(label, width, open(view), .Some(.Cyan)))
+    for i in 0..shown { out.push(items[i].clone()) }
+    if hidden && budget > 0 {
+        out.push(single("  … See all (${items.len()})", width, open(view), .Some(.Cyan)))
+    }
+}
+
+/// Body of the overview. `reviews` adds the row that leads to them.
+pub fn sections(data: Data, width: u64, room: u64) -> Vec<Row> {
+    let managed = data.managed()
+    let mark = if managed { "▸ " } else { "" }
+    let fixed: u64 = if managed { 7 } else { 4 }
+    let budget = (room - std.num.min(room, fixed)) / 3
+    let out: Vec<Row> = []
+    if managed {
+        out.push(single("▸ Waiting for You · Reviews", width, open(.Reviews), .Some(.Cyan)))
+    }
+    let agents: Vec<Row> = []
+    let online: u64 = 0
+    if managed {
+        for branch in tree(data.agents) {
+            let agent = data.agents[branch.index]
+            let (label, tone) = managed_label(agent, branch.prefix)
+            agents.push(work_row(data, agent, label, tone, width, open(.Agents))
+                ?? single(label, width, open(.Agents), .Some(tone)))
+        }
+    } else {
+        let order: Vec<u64> = []
+        for i in 0..data.agents.len() {
+            if data.agents[i].role != "operator" { order.push(i) }
+        }
+        order.sort_by { a, b =>
+            let left = data.agents[a]
+            let right = data.agents[b]
+            if left.active != right.active { return if left.active { .Less } else { .Greater } }
+            if left.online != right.online { return if left.online { .Less } else { .Greater } }
+            std.text.cmp(left.id, right.id)
+        }
+        for i in order {
+            let (label, tone) = manual_label(data.agents[i], data.now)
+            agents.push(single(label, width, open(.Agents), tone))
+        }
+    }
+    for agent in data.agents {
+        if agent.online && agent.role != "operator" { online += 1 }
+    }
+    section(mut out, "${mark}Agents  ·  $online/${agents.len()} online", agents, width, std.num.min<u64>(budget, 8), 8, .Agents)
+    let rerouted = false
+    for message in data.global {
+        if managed && reroute(message.body) { rerouted = true }
+    }
+    let total = data.global.len()
+    out.push(single(
+        if rerouted { "▸ Global Messages · REROUTE · $total" } else { "▸ Global Messages  ·  $total messages  ·  Open chat" },
+        width, open(.Global), .Some(.Cyan)))
+    let chats: Vec<Row> = []
+    let urgent = false
+    for dialog in dialogs(data) {
+        if managed && dialog.reroute { urgent = true }
+        let (label, tone) = dialog_label(dialog, managed, data.now)
+        chats.push(single(label, width,
+            open(.Private { first: dialog.first.clone(), second: dialog.second.clone() }), tone))
+    }
+    section(mut out,
+        if urgent { "${mark}Private Chats · REROUTE · ${chats.len()}" } else { "${mark}Private Chats  ·  ${chats.len()} dialogs" },
+        chats, width, std.num.min<u64>(budget, 10), 10, .PrivateList)
+    let locks: Vec<Row> = []
+    for lock in data.locks { locks.push(single(lock_label(lock, data.now), width, open(.Locks), .None)) }
+    section(mut out, "${mark}File Locks  ·  ${locks.len()} reserved", locks, width, budget, 10, .Locks)
+    out
+}
+
+pub fn status_label(status: str) -> str {
+    match status {
+        "blocked" => "Blocked",
+        "started" => "In progress",
+        "assigned" => "Assigned",
+        "done" | "completed" => "Done",
+        "stopped" => "Stopped",
+        "returned" => "Needs reassignment",
+        _ => "Queued",
+    }
+}
+
+pub fn status_tone(label: str) -> Tone {
+    match label {
+        "Needs reassignment" => .Yellow,
+        "Blocked" | "Stopped" => .Red,
+        "Done" => .Green,
+        "In progress" => .Cyan,
+        _ => .Grey,
+    }
+}
+
+/// An open task whose agent is blocked counts as blocked.
+pub fn task_state(task: Task) -> str {
+    if (task.status == "assigned" || task.status == "started") && task.activity == "blocked" { return "blocked" }
+    task.status.clone()
+}
+
+pub fn counts(task: Task, width: u64) -> str {
+    if width >= 32 { "  ·  ${task.active}/${task.launched} agents" } else { "  ${task.active}/${task.launched}" }
+}
+
+priv fn preview(task: Task, width: u64) -> Row {
+    let target: Option<Target> = .Some(.Task { id: .Some(task.id.clone()) })
+    let suffix = counts(task, width)
+    let taken = width_of(suffix) + 2
+    if width <= taken { return single("${task.active}/${task.launched}", width, target, .Some(.Grey)) }
+    let room = width - taken
+    let status = status_label(task_state(task))
+    let title = visible(task.title, 90)
+    let label = " · $status"
+    let cells = width_of(label)
+    if width_of(title) + cells > room && !(status == "Blocked" && room >= cells + 16) { label = "" }
+    let parts: Vec<Part> = [part("  ", .None)]
+    parts.append_move(title_parts(clip(title, room - width_of(label)),
+        .Some(task_tone(task.id))))
+    parts.push(part(label, .Some(status_tone(status))))
+    parts.push(part(suffix, .Some(.Grey)))
+    styled(parts, width, target)
+}
+
+priv struct Decision {
+    label: str,
+    task: str,
+    fallback: str,
+    tone: Tone,
+    target: Target,
+}
+
+/// Reviews, questions and blocked tasks that wait for the operator.
+priv fn decisions(data: Data, width: u64, limit: u64) -> Vec<Row> {
+    let waiting: Vec<Decision> = []
+    let covered: Set<str> = Set.new()
+    for review in data.reviews {
+        let _ = covered.insert(review.task.clone())
+        waiting.push(Decision { label: "▸ Review ready  ·  ", task: review.task.clone(), fallback: review.title.clone(),
+            tone: .Magenta, target: .Open { view: .Review { id: review.id.clone(), revision: review.revision.clone() } } })
+    }
+    for question in data.questions {
+        let _ = covered.insert(question.task.clone())
+        waiting.push(Decision { label: "▸ Needs answer  ·  ", task: question.task.clone(), fallback: question.asker.clone(),
+            tone: .Yellow, target: .Question { seq: question.seq } })
+    }
+    // Keep a place for a question even when reviews have piled up.
+    if data.reviews.len() > 1 && data.questions.len() > 0 {
+        let first = waiting.remove(data.reviews.len()) ?? waiting[0].clone()
+        waiting.insert(1, move first) ?? ()
+    }
+    for task in data.tasks {
+        if task.status == "blocked" && !covered.contains(task.id) {
+            waiting.push(Decision { label: "▸ Blocked  ·  ", task: task.id.clone(), fallback: task.title.clone(),
+                tone: .Red, target: .Task { id: .Some(task.id.clone()) } })
+        }
+    }
+    let rows: Vec<Row> = []
+    for i in 0..std.num.min(limit, waiting.len()) {
+        let entry = waiting[i]
+        let title = visible(entry.fallback, 100)
+        let suffix = ""
+        for task in data.tasks {
+            if task.id != entry.task { continue }
+            title = visible(task.title, 100)
+            if entry.tone == .Red && !task.activity.is_empty() { title.push(" · ${visible(task.activity, 50)}") }
+            suffix = "  ·  ${task.active}/${task.launched} agents"
+        }
+        let taken = width_of(entry.label)
+        if width_of(suffix) + taken + 8 >= width { suffix = "" }
+        let room = width - std.num.min(width, taken + width_of(suffix))
+        let parts: Vec<Part> = [part(entry.label, .Some(entry.tone))]
+        parts.append_move(title_parts(clip(title, room), .None))
+        parts.push(part(suffix, .Some(.Grey)))
+        rows.push(styled(parts, width, .Some(entry.target.clone())))
+    }
+    if waiting.len() > limit {
+        rows.push(single("  … See all in Tasks · ⌘⇧L", width, open(.Tasks), .Some(.Cyan)))
+    }
+    rows
+}
+
+priv fn tasks_link(count: u64, width: u64) -> Row {
+    let label = if width >= 24 { "▸ Tasks ($count) · ⌘⇧L" } else if width >= 9 { "Tasks ⌘⇧L" } else { "⌘⇧L" }
+    single(label, width, open(.Tasks), .Some(.Cyan))
+}
+
+priv fn urgency(task: Task) -> u64 {
+    match task_state(task) {
+        "blocked" | "returned" | "returning" => 0,
+        "started" | "assigned" => 1,
+        "done" | "completed" | "stopped" => 3,
+        _ => 2,
+    }
+}
+
+/// The board beside or above the chat, at most `limit` rows. Links to every
+/// section stay before any preview does.
+pub fn embedded(data: Data, endpoint: str, width: u64, limit: u64) -> Vec<Row> {
+    if limit == 0 || width == 0 { return [] }
+    let tasks = tasks_link(data.tasks.len(), width)
+    if limit == 1 { return [tasks.clone()] }
+    let rows = heading(data, endpoint, width)
+    let body = sections(data, width, limit - std.num.min(limit, rows.len() + 1))
+    if limit <= 14 && width < 44 {
+        rows = [single("Bus Station  /  Live Board", width, .None, .Some(.Cyan))]
+        if limit >= 5 { rows.push(single(visible(endpoint, 80), width, .None, .Some(.Grey))) }
+    } else if limit <= 4 {
+        rows.truncate(1)
+    }
+    rows.truncate(limit - 1)
+    rows.push(move tasks)
+    // Six rows stay free for the sections below.
+    let spare = limit - std.num.min(limit, rows.len() + 6)
+    let order: Vec<u64> = []
+    for i in 0..data.tasks.len() { order.push(i) }
+    order.sort_by_key { i => urgency(data.tasks[i]) * 1000000 + i }
+    for at in 0..std.num.min(std.num.min(std.num.clamp<u64>(limit / 7, 1, 4), spare), order.len()) {
+        rows.push(preview(data.tasks[order[at]], width))
+    }
+    let attention = std.num.min<u64>(limit - std.num.min(limit, rows.len() + 6), 5)
+    if attention > 0 {
+        let waiting = decisions(data, width, std.num.min<u64>(attention, 4))
+        waiting.truncate(attention)
+        rows.append_move(move waiting)
+    }
+    let entries: Vec<Row> = []
+    for row in body {
+        if row.target != open(.Reviews) {
+            entries.push(row.clone())
+            continue
+        }
+        let reviews = data.reviews.len()
+        entries.push(if reviews == 0 { row.clone() } else {
+            single("▸ Waiting for You · Reviews ($reviews)", width, open(.Reviews), .Some(.Yellow))
+        })
+        let questions = data.questions.len()
+        entries.push(if questions == 0 {
+            single("▸ Questions · ⌘⇧U", width, open(.Questions), .Some(.Cyan))
+        } else {
+            single("▸ Questions ($questions) · ⌘⇧U", width, open(.Questions), .Some(.Yellow))
+        })
+    }
+    let room = limit - std.num.min(limit, rows.len())
+    if entries.len() > room {
+        // Keep one link per section and drop the previews.
+        let links: Vec<Row> = []
+        for row in entries {
+            let known = row.target is .Some(target) && target is .Open { view } && view is .Private { .. }
+            for link in links {
+                if link.target == row.target { known = true }
+            }
+            if !known { links.push(row.clone()) }
+        }
+        entries = move links
+    }
+    entries.truncate(room)
+    rows.append_move(move entries)
+    rows
+}

@@ -1,0 +1,565 @@
+namespace bus_station.dashboard
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// Quote a text as JSON.
+priv fn q(text: str) -> str { std.json.encode(text) }
+
+priv fn agent(id: str, role: str, parent: str, lifecycle: str) -> str {
+    let above = if parent.is_empty() { "null" } else { q(parent) }
+    let state = if lifecycle.is_empty() { "null" } else { q(lifecycle) }
+    "{\"id\":${q(id)},\"role\":${q(role)},\"online\":true,\"active\":false,\"last_heartbeat\":990.0,\"last_activity\":0.0,\"parent\":$above,\"lifecycle\":$state,\"managed\":true,\"task_id\":\"T1\"}"
+}
+
+priv fn said(seq: u64, sender: str, body: str, extra: str) -> str {
+    "{\"seq\":$seq,\"sender\":${q(sender)},\"request_id\":\"r$seq\",\"body\":${q(body)},\"created\":900.0$extra}"
+}
+
+priv struct Fixture {
+    agents: Vec<str> = [],
+    global: Vec<str> = [],
+    private: Vec<str> = [],
+    chat: Vec<str> = [],
+    tasks: Vec<str> = [],
+    questions: Vec<str> = [],
+    extra: str = "",
+}
+
+priv fn managed() -> Fixture {
+    Fixture {
+        agents: [agent("You", "operator", "", ""), agent("DispatchDesk", "dispatcher", "", ""),
+            agent("Conductor", "manager", "", "running"), agent("Express", "orchestrator", "Conductor", "blocked"),
+            agent("Local-1", "worker", "Express", "done")],
+        tasks: [
+            "{\"id\":\"T1\",\"title\":\"Fix the bell\",\"owner\":\"Conductor\",\"status\":\"started\",\"agents_active\":1,\"agents_launched\":3}",
+            "{\"id\":\"T2\",\"title\":\"Paint walls\",\"owner\":\"\",\"status\":\"blocked\",\"agents_active\":0,\"agents_launched\":1}",
+        ],
+    }
+}
+
+priv fn json(fixture: Fixture) -> str {
+    let public = "{\"captured_at\":1000.0,\"agents\":[${std.text.join(fixture.agents, ",")}],\"reservations\":[{\"path\":\"src/a.rs\",\"owner\":\"Express\",\"generation\":4,\"expires\":1030.5}],\"global_messages\":[${std.text.join(fixture.global, ",")}]}"
+    "{\"public\":$public,\"private_messages\":[${std.text.join(fixture.private, ",")}],\"chat\":[${std.text.join(fixture.chat, ",")}],\"tasks\":[${std.text.join(fixture.tasks, ",")}],\"questions\":[${std.text.join(fixture.questions, ",")}],\"reviews\":[]${fixture.extra}}"
+}
+
+priv fn question(seq: u64, body: str, choices: str) -> str {
+    "{\"seq\":$seq,\"task_id\":\"T1\",\"asker\":\"Express\",\"body\":${q(body)},\"choices\":[$choices]}"
+}
+
+priv fn request(id: u64, lines: Vec<str>) -> bus_station.operator_ui.Approval {
+    bus_station.operator_ui.Approval { id, agent: "Express", tool: "Bash", task: "Fix the bell", lines: lines.clone() }
+}
+
+priv fn settings() -> ModelSettings {
+    let haiku = ModelChoice { provider: "Claude", id: "haiku", label: "Haiku" }
+    let roles: Vec<RoleModel> = []
+    for role in ["Dispatcher", "Manager", "Orchestrator"] { roles.push(RoleModel { role: role.clone(), model: haiku.clone(), warning: "" }) }
+    ModelSettings { saved: true, roles: move roles, catalog: [haiku.clone(), ModelChoice { provider: "Claude", id: "opus", label: "Opus" },
+        ModelChoice { provider: "Codex", id: "gpt-x", label: "GPT X" }], note: "Catalogs reported by Claude and Codex" }
+}
+
+priv fn start(fixture: Fixture) -> Screen {
+    let screen = Screen.new(!fixture.tasks.is_empty(), "127.0.0.1:1234", settings(), false, 2 * SECOND)
+    screen.load(json(fixture), 0)
+    screen
+}
+
+/// The text on each row, as a terminal shows it. Fails on any escape that the
+/// dashboard does not use.
+priv fn grid(output: str, width: u64, height: u64) -> str {
+    let rows: Vec<str> = []
+    for _ in 0..height { rows.push("") }
+    let parts = output.split("\x1b[")
+    let y: u64 = 0
+    for i in 1..parts.len() {
+        let end = std.text.skip_bytes(parts[i], 0, { c => std.text.is_ascii_digit(c) || c == ';' || c == '?' })
+        let last = parts[i].byte(end)
+        let position: str = parts[i][0..end].clone()
+        let numbers = position.split(";")
+        assert last == 'H' || last == 'm' || last == 'J' || last == 'h' || last == 'l'
+        if last == 'H' {
+            y = (std.num.parse_u64(numbers[0]) ?? 0) - 1
+            let x = (std.num.parse_u64(numbers[1]) ?? 0) - 1
+            assert y < height
+            if parts[i].len() > end + 1 {
+                assert width_of(rows[y]) <= x
+                rows[y].push(" ".repeat(x - width_of(rows[y])))
+            }
+        }
+        rows[y].push(parts[i][end + 1..parts[i].len()])
+        assert !rows[y].contains("\x1b") && width_of(rows[y]) < width
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn look(mut screen: Screen, cols: u64, lines: u64, now: u64) -> str {
+    grid(screen.draw(cols, lines, now), cols, lines)
+}
+
+priv fn send(mut screen: Screen, keys: str, now: u64) {
+    let decoder = bus_station.dashboard_keys.Decoder.new()
+    screen.input(decoder.read(std.bytes.Bytes.from_vec(std.bytes.of_str(keys))), now)
+}
+
+/// Press keys the way a person does: look, press, look again, wait.
+priv fn tap(mut screen: Screen, keys: str) -> str {
+    let _ = settle(mut screen)
+    send(mut screen, keys, 90 * SECOND)
+    settle(mut screen)
+}
+
+priv fn settle(mut screen: Screen) -> str {
+    let _ = look(mut screen, 80, 40, 80 * SECOND)
+    screen.input([.Quiet], 90 * SECOND)
+    look(mut screen, 80, 40, 90 * SECOND)
+}
+
+priv fn asking() -> Fixture {
+    let fixture = managed()
+    fixture.chat = [said(5, "DispatchDesk", "QUESTION | Which?", ""), said(2, "You", "Please fix it", "")]
+    fixture.questions = [question(5, "QUESTION | task=T1 | Which colour? (1) roof (2) door", "\"Red\",\"Blue\"")]
+    fixture
+}
+
+test "the managed window shows the board beside the chat" {
+    let screen = start(asking())
+    let shown = look(mut screen, 130, 34, 0)
+    assert shown.starts_with("Bus Station  /  Live Board  ·  127.0.0.1:1234       │ Chat with Dispatcher\n")
+    assert shown.contains("  Fix the bell · In progress  ·  1/3 agents")
+    assert shown.contains("▸ Needs answer  ·  Fix the bell  ·  1/3 agents")
+    assert shown.contains("  └─ Express · orch ! Blocked")
+    assert shown.contains("│ Your input needed · Fix the bell")
+    assert shown.contains("│   (2) door")
+    assert shown.ends_with("▸ Settings · Haiku · ⌘⇧S                            │ To dispatcher › ")
+}
+
+test "the manual window opens on the overview without a draft" {
+    let fixture = Fixture { agents: [agent("Beta", "worker", "", ""), agent("Alpha", "worker", "", "")] }
+    let screen = start(fixture)
+    let shown = look(mut screen, 100, 24, 0)
+    assert shown.contains("Agents  ·  2/2 online\n  IDLE     Alpha  (worker)  heartbeat 10s ago  activity never\n  IDLE     Beta")
+    assert shown.contains("LIVE · 1/") && !shown.contains("Settings") && !shown.contains("dispatcher ›")
+    send(mut screen, "\x1b[B", 0)
+    send(mut screen, "q", 0)
+    assert screen.take_events() == [.Quit]
+}
+
+test "every window size draws inside its borders" {
+    let fixture = asking()
+    fixture.chat.push(said(7, "DispatchDesk", "`界界界` 👩‍💻 \x1b[31mred\u{202e}\x07\r\n```\n\tcode\x1b]0;x\n```", ",\"task_id\":\"T1\""))
+    fixture.tasks.push("{\"id\":\"T9\",\"title\":\"\\u001b[2J界界\\nx\",\"owner\":\"Express\",\"status\":\"started\"}")
+    fixture.global = [said(8, "\x1b[2J", "\x1b[2J", "")]
+    let screen = start(fixture)
+    screen.set_approvals([request(1, ["command: \x1b[2J 界界界界界界界界界"])])
+    screen.status = "status \x1b[2J"
+    for cols in [2u64, 3, 7, 13, 14, 25, 44, 80, 108, 200] {
+        for lines in [1u64, 2, 3, 5, 6, 12, 15, 40] {
+            let _ = look(mut screen, cols, lines, 0)
+        }
+    }
+    for view in [View.Overview, View.Tasks] {
+        open_view(mut screen, view)
+        for cols in [2u64, 14, 80, 200] { let _ = look(mut screen, cols, 12, 0) }
+    }
+}
+
+test "a long history follows its end and scrolls to the start" {
+    let fixture = managed()
+    for i in 1..=3000 { fixture.chat.push(said(i, "You", "message $i", "")) }
+    fixture.extra = ",\"messages_omitted\":true"
+    let screen = start(fixture)
+    assert settle(mut screen).contains("message 3000")
+    let top = tap(mut screen, "\x1b[H")
+    assert top.contains("Older messages are not shown.") && top.contains("message 1\n")
+    assert top.contains("End latest")
+    // New messages do not move a reader; End goes back to following.
+    fixture.chat.push(said(3001, "You", "message 3001", ""))
+    screen.load(json(fixture), 0)
+    assert settle(mut screen).contains("message 1\n")
+    assert tap(mut screen, "\x1b[F").contains("message 3001")
+}
+
+test "a draft edits whole characters at the caret" {
+    let screen = start(managed())
+    assert tap(mut screen, "ab👩‍💻d\x1b[D\x1b[D\x7f").contains("› a👩‍💻d")
+    let _ = tap(mut screen, "\x1b[3~X")
+    assert screen.draft.text == "aXd"
+    let _ = tap(mut screen, "\x1b[200~1\r\n2\x1b[201~\r")
+    assert screen.take_events() == [.Submit { text: "aX1\n2d" }]
+    assert screen.draft.text == ""
+    screen.draft.insert("é".repeat(3000))
+    assert screen.draft.text.len() == 4000
+    let (line, caret) = screen.draft.window(20, "› ", .Cyan, "")
+    // The caret takes the last cell.
+    assert width_of(line.text) == 19 && caret == 19
+}
+
+test "unsent messages return in order ahead of newer typing" {
+    let screen = start(managed())
+    send(mut screen, "one\rtwo\rlater", 0)
+    for event in screen.take_events() { screen.failed(event, "station is full") }
+    assert screen.draft.text == "one\ntwo\nlater"
+    assert settle(mut screen).contains("Not sent: station is full")
+}
+
+test "a choice needs a drawn focus and then Enter" {
+    let screen = start(asking())
+    // Buffered before the question was drawn, then in one burst.
+    send(mut screen, "\t\t\r", 0)
+    let _ = settle(mut screen)
+    send(mut screen, "\t\t\r", 90 * SECOND)
+    assert screen.take_events().is_empty()
+    let _ = tap(mut screen, "x\x7f")
+    let _ = tap(mut screen, "\t")
+    let _ = tap(mut screen, "\t")
+    let _ = tap(mut screen, "\r")
+    assert screen.take_events() == [.Choose { seq: 5, choice: "Red" }]
+}
+
+test "a typed answer goes to its question and never to the chat" {
+    let screen = start(asking())
+    let _ = tap(mut screen, "\t")
+    assert tap(mut screen, "\r").contains("Answering: Fix the bell · Esc detaches")
+    let _ = tap(mut screen, "green")
+    screen.load(json(managed()), 0)
+    assert tap(mut screen, "\r").contains("That question is closed")
+    assert screen.take_events().is_empty() && screen.draft.text == "green"
+    screen.load(json(asking()), 0)
+    // The question's return dropped nothing, so Enter answers it.
+    let _ = tap(mut screen, "\r")
+    let events = screen.take_events()
+    assert events == [.Answer { seq: 5, text: "green" }]
+    screen.failed(events[0], "closed")
+    assert screen.draft.text == "green" && screen.question == .Some(5)
+}
+
+test "an approval is decided only on its own drawn button" {
+    let screen = start(managed())
+    screen.set_approvals([request(1, ["command: ls"])])
+    assert settle(mut screen).contains("  ▸ Allow once")
+    let _ = tap(mut screen, "\t")
+    // Another request takes its place before Enter.
+    screen.set_approvals([request(2, ["command: rm"])])
+    send(mut screen, "\r", 90 * SECOND)
+    assert screen.take_events().is_empty()
+    // The same ID with other input is another request as well.
+    let _ = tap(mut screen, "\t")
+    screen.set_approvals([request(2, ["command: rm -rf"])])
+    send(mut screen, "\r", 90 * SECOND)
+    assert screen.take_events().is_empty()
+    assert tap(mut screen, "\t").contains("Enter allows Bash for Express once")
+    let _ = tap(mut screen, "\r")
+    assert screen.take_events() == [.Decide { id: 2, allow: true }]
+}
+
+test "Allow waits for the whole input and the hold" {
+    let screen = start(managed())
+    let lines: Vec<str> = []
+    for i in 0..60 { lines.push("line$i") }
+    screen.set_approvals([request(3, lines)])
+    assert settle(mut screen).contains("Allow once: read all of it first")
+    for _ in 0..8 {
+        let _ = tap(mut screen, "\t")
+        let shown = tap(mut screen, "\r")
+        if shown.contains("line59") { break }
+    }
+    assert settle(mut screen).contains("  ▸ Allow once")
+    // Without a known size nothing may be decided.
+    let _ = screen.draw(0, 0, 100 * SECOND)
+    screen.input([.Quiet], 200 * SECOND)
+    assert !screen.armed
+}
+
+test "a click decides only what stayed in place" {
+    let screen = start(managed())
+    screen.set_approvals([request(1, ["command: ls"])])
+    let _ = look(mut screen, 80, 40, 10 * SECOND)
+    let row: u64 = 0
+    for button in screen.buttons {
+        if button.1 == (.Decision { id: 1, allow: false }) { row = button.0 + 1 }
+    }
+    let hit = "\x1b[<0;5;${row}M"
+    send(mut screen, hit, 10 * SECOND)
+    let _ = look(mut screen, 80, 40, 10 * SECOND)
+    screen.input([.Quiet], 10 * SECOND + SECOND / 2)
+    send(mut screen, hit, 10 * SECOND + SECOND / 2)
+    assert screen.take_events().is_empty()
+    let _ = look(mut screen, 80, 40, 11 * SECOND)
+    screen.input([.Quiet], 12 * SECOND)
+    // Scrolled in the same burst: the click may mean another row.
+    send(mut screen, "\x1b[<64;5;5M$hit", 12 * SECOND)
+    assert screen.take_events().is_empty()
+    let _ = tap(mut screen, "\x1b[F")
+    let _ = look(mut screen, 80, 40, 95 * SECOND)
+    send(mut screen, hit, 96 * SECOND)
+    assert screen.take_events() == [.Decide { id: 1, allow: false }]
+}
+
+test "the panel above Settings shows only the first approval and advances" {
+    let screen = start(managed())
+    let first = request(1, ["command: ls"])
+    let second = request(2, ["command: rm"])
+    screen.set_approvals([second.clone(), first])
+    let shown = settle(mut screen)
+    assert shown.contains("command: ls") && !shown.contains("command: rm")
+    assert screen.view == .Owner
+    let row = screen.settings_row
+    screen.set_approvals([second])
+    assert settle(mut screen).contains("command: rm")
+    assert screen.settings_row == row
+    open_view(mut screen, .Locks)
+    assert !settle(mut screen).contains("command: rm")
+}
+
+test "chords open views and Esc comes back to the draft" {
+    let screen = start(asking())
+    let _ = tap(mut screen, "half")
+    assert tap(mut screen, "\x1b[97;10u").contains("Back to station")
+    assert screen.view == .Agents
+    let _ = tap(mut screen, "\x1b[27u")
+    assert screen.view == .Owner && screen.draft.text == "half"
+    // An unknown Command chord types nothing.
+    let _ = tap(mut screen, "\x1b[122;9u\x1b[122;10u")
+    assert screen.draft.text == "half"
+    let _ = tap(mut screen, "\x1b[27u")
+    let _ = tap(mut screen, "\x04")
+    assert screen.take_events() == [.Quit]
+}
+
+test "a follow-up goes to the task chosen on the board" {
+    let screen = start(managed())
+    let _ = look(mut screen, 130, 34, 0)
+    // The third row is the most urgent task.
+    send(mut screen, "\x1b[<0;4;4M", 0)
+    let shown = look(mut screen, 130, 34, 0)
+    assert shown.contains("Updating task: Paint walls · Esc detaches") && shown.contains("Update › ")
+    send(mut screen, "blue\r", 0)
+    assert screen.take_events() == [.FollowUp { task: "T2", text: "blue" }]
+}
+
+test "private messages of agents stay out of a public snapshot" {
+    let fixture = Fixture { agents: [agent("Alpha", "worker", "", "")] }
+    let public = std.json.Value.parse(json(fixture))?.get("public")?
+    let data = Data.read(public)
+    assert data.private.is_empty() && data.chat.is_empty() && data.questions.is_empty()
+}
+
+test "an unknown task on the board is not attached" {
+    let screen = start(asking())
+    activate(mut screen, .Task { id: .Some("nope") })
+    assert screen.task.is_none()
+}
+
+test "a new card holds its buttons for a moment" {
+    let screen = start(managed())
+    screen.set_approvals([request(1, ["command: ls"])])
+    let _ = settle(mut screen)
+    let now = 200 * SECOND
+    screen.set_approvals([request(2, ["command: rm"])])
+    let _ = look(mut screen, 80, 40, now)
+    screen.input([.Quiet], now + SECOND / 2)
+    send(mut screen, "\t", now + SECOND / 2)
+    assert screen.focus.is_none()
+    let _ = look(mut screen, 80, 40, now + SECOND / 2)
+    screen.input([.Quiet], now + SECOND / 2)
+    send(mut screen, "\r", now + SECOND / 2)
+    assert screen.take_events().is_empty()
+    // The same key works once the hold is over.
+    screen.input([.Quiet], now + SECOND)
+    send(mut screen, "\t", now + SECOND)
+    assert screen.focus.is_some()
+}
+
+test "a new chat message leaves the approval buttons in place" {
+    let fixture = managed()
+    fixture.chat = [said(1, "You", "one", "")]
+    let screen = start(fixture)
+    screen.set_approvals([request(1, ["command: ls"])])
+    let _ = settle(mut screen)
+    fixture.chat.push(said(2, "You", "two", ""))
+    screen.load(json(fixture), 200 * SECOND)
+    let _ = look(mut screen, 80, 40, 200 * SECOND)
+    assert screen.armed
+    let hit = "\x1b[<0;5;${screen.buttons[1].0 + 1}M"
+    send(mut screen, hit, 200 * SECOND + SECOND / 2)
+    assert screen.take_events() == [.Decide { id: 1, allow: false }]
+}
+
+test "a changed request must be read again" {
+    let screen = start(managed())
+    screen.set_approvals([request(1, ["command: ls"])])
+    assert settle(mut screen).contains("▸ Allow once")
+    let lines: Vec<str> = []
+    for i in 0..60 { lines.push("line$i") }
+    screen.set_approvals([request(1, lines)])
+    // Everything that was seen belongs to the old input.
+    assert screen.seen.lookup(1).is_none()
+    assert settle(mut screen).contains("read all of it first")
+}
+
+test "a snapshot of the real station fills the chat and the board" {
+    let s = bus_station.store.Station.new()
+    bus_station.store.start_operator_chat(mut s, 100.0)?
+    let root = bus_station.store.operator_submit(mut s, "#12 — Fix the bell", 100.0)?
+    let task = root.task_id ?? ""
+    bus_station.store.register(mut s, "Alpha", "orchestrator", 100.0)?
+    let _ = bus_station.store.assign_root(mut s, "DispatchDesk", task, "Alpha", .None, 100.0)?
+    let update = bus_station.store.operator_submit(mut s, "one more thing", 101.0)?
+    bus_station.store.dispatch_operator_followup(mut s, "DispatchDesk", update.seq, task, 101.0)?
+    let asked = bus_station.store.ask_operator(mut s, "Alpha", task, "q1", "Which plan?", ["A", "B"], 102.0)?
+    let card = bus_station.store.forward_private(mut s, "DispatchDesk", asked.seq, "You", .None, 102.0)?
+
+    let screen = Screen.new(true, "127.0.0.1:1", settings(), false, SECOND)
+    screen.load(std.json.encode(bus_station.store.operator_snapshot(s, 103.0, 100)?), 0)
+    let shown = look(mut screen, 130, 34, 0)
+    // The tag gives a follow-up its task, not the draft ID it was sent with.
+    assert screen.data.tags.lookup(update.seq) == .Some(task)
+    assert shown.contains("You · Alpha · #12 — Fix the bell\n") && shown.contains("one more thing")
+    assert shown.contains("Your input needed · #12 — Fix the bell") && shown.contains("  ▸ B")
+    assert shown.contains("Alpha · orch")
+    assert screen.data.questions[0].seq == card.seq
+    let rows = question_rows(screen.data, screen.data.questions[0], 80)
+    assert coloured(rows, .Key) == "#12|"
+}
+
+test "Tab accepts the previewed agent name in the Dispatcher draft" {
+    let screen = start(managed())
+    let shown = tap(mut screen, "Попроси @ex, будь ласка")
+    assert !shown.contains("@express,") && !shown.contains("Tab:")
+    for _ in 0..12 { send(mut screen, "\x1b[D", 90 * SECOND) }
+    let preview = settle(mut screen)
+    assert preview.contains("Попроси @express, будь ласка") && !preview.contains("Tab:")
+    assert screen.draft.text == "Попроси @ex, будь ласка"
+    let completed = tap(mut screen, "\t")
+    assert completed.contains("Попроси @Express, будь ласка")
+    assert screen.draft.text == "Попроси @Express, будь ласка"
+    assert screen.events.is_empty()
+    send(mut screen, "!", 90 * SECOND)
+    assert screen.draft.text == "Попроси @Express!, будь ласка"
+}
+
+test "draft lines align under the first line's text at every width" {
+    let draft = bus_station.dashboard.Draft { text: "first\nsecond", caret: 12 }
+    let (rows, row, column) = draft.rows(40, "To dispatcher › ", .Cyan, 4, "")
+    assert rows[0].text == "To dispatcher › first"
+    assert rows[1].text == "${" ".repeat(16)}second"
+    assert (row, column) == (1, 22)
+    for width in 1..30 {
+        let (rows, _, column) = draft.rows(width, "To dispatcher › ", .Cyan, 4, "")
+        assert column < width
+        for shown in rows { assert width_of(shown.text) <= width }
+    }
+}
+
+test "Shift+Return starts a visible draft line and Return sends it" {
+    let screen = start(managed())
+    let view = tap(mut screen, "first\x1b[13;2usecond")
+    assert view.contains("› first\n${" ".repeat(16)}second")
+    assert screen.take_events().is_empty()
+    send(mut screen, "\r", 90 * SECOND)
+    assert screen.take_events() == [.Submit { text: "first\nsecond" }]
+}
+
+test "a long draft keeps the caret's line in view above the hint" {
+    let screen = start(managed())
+    let view = tap(mut screen, "1\n2\n3\n4\n5")
+    let indent = " ".repeat(16)
+    assert view.contains("› 2\n${indent}3\n${indent}4\n${indent}5") && !view.contains("› 1")
+    assert view.contains("⇧Return newline · Esc cancel\nTo dispatcher › 2")
+    for _ in 0..8 { send(mut screen, "\x1b[D", 90 * SECOND) }
+    assert settle(mut screen).contains("› 1\n${indent}2\n${indent}3\n${indent}4")
+    // Without room for more rows only the caret's line shows.
+    assert look(mut screen, 80, 9, 0).contains("› 1")
+}
+
+test "the approval panel fits every window size" {
+    let screen = start(managed())
+    let lines: Vec<str> = []
+    for i in 0..30 { lines.push("a long command line number $i that has to wrap") }
+    screen.set_approvals([request(1, lines)])
+    for height in 1..40 {
+        for width in [1u64, 13, 14, 30, 44, 80, 120, 200] {
+            let _ = screen.draw(width, height, 100 * SECOND)
+            if screen.notice_row is .Some(first) {
+                assert screen.settings_row == .Some(first + screen.approval_rows.len())
+                assert screen.head + screen.page <= height
+            }
+        }
+    }
+    let _ = screen.draw(120, 40, 100 * SECOND)
+    assert screen.notice_row.is_some()
+}
+
+/// Where `text` stands on the drawn screen, as a mouse report counts it.
+priv fn cell_of(shown: str, text: str) -> str {
+    let rows = shown.split("\n")
+    for y in 0..rows.len() {
+        let at = rows[y].find(text) ?? continue
+        return "${width_of(rows[y][0..at]) + 1};${y + 1}"
+    }
+    assert false
+    ""
+}
+
+test "a drag in the chat copies the text without margins or line breaks of the window" {
+    let fixture = managed()
+    fixture.chat = [said(9, "DispatchDesk", "Готово. ${"слово ".repeat(12)}кінець\n- пункт 💡 раз\n\nоста́ння", "")]
+    let screen = start(fixture)
+    let shown = tap(mut screen, "чернетка")
+    let from = cell_of(shown, "Готово")
+    let to = cell_of(shown, "раз")
+    send(mut screen, "\x1b[<0;${from}M", 91 * SECOND)
+    send(mut screen, "\x1b[<32;${to}M", 91 * SECOND)
+    assert screen.take_events().is_empty()
+    send(mut screen, "\x1b[<0;${to}m", 91 * SECOND)
+    let copied: Event = .Copy { text: "Готово. ${"слово ".repeat(12)}кінець\n- пункт 💡 р" }
+    assert screen.take_events() == [copied.clone()]
+    assert screen.draw(80, 40, 91 * SECOND).contains("\x1b[7mГотово.")
+    assert settle(mut screen).contains("Copied")
+    // Ctrl+C must not close the station, and Esc keeps the draft.
+    send(mut screen, "\x03", 92 * SECOND)
+    assert screen.take_events() == [copied.clone()]
+    let after = tap(mut screen, "\x1b[27u")
+    assert !after.contains("Copied") && after.contains("чернетка")
+    // Upwards, the same cells give the same text.
+    send(mut screen, "\x1b[<0;${to}M\x1b[<0;${from}m", 93 * SECOND)
+    assert screen.take_events() == [copied.clone()]
+    // New text above moves the rows, so the mark must not stay on other text.
+    fixture.chat = [said(9, "DispatchDesk", "Інше", "")]
+    screen.load(json(fixture), 94 * SECOND)
+    let _ = settle(mut screen)
+    assert screen.selection.is_none()
+}
+
+test "a click in the chat acts on release and a drag does not" {
+    let screen = start(asking())
+    let at = cell_of(settle(mut screen), "Which colour")
+    send(mut screen, "\x1b[<0;${at}M", 91 * SECOND)
+    assert screen.question.is_none()
+    send(mut screen, "\x1b[<0;${at}m", 91 * SECOND)
+    assert screen.question == .Some(5) && screen.take_events().is_empty()
+    let _ = tap(mut screen, "\x1b[27u")
+    send(mut screen, "\x1b[<0;${at}M\x1b[<0;1;40m", 92 * SECOND)
+    assert screen.question.is_none()
+    assert screen.take_events().len() == 1
+}
+
+test "a drag past the edge scrolls and new messages do not move the text under it" {
+    let fixture = managed()
+    fixture.chat = [said(9, "DispatchDesk", "рядок\n".repeat(60), "")]
+    let screen = start(fixture)
+    let _ = settle(mut screen)
+    let before = screen.offset
+    send(mut screen, "\x1b[<0;5;${screen.head + 3}M", 91 * SECOND)
+    fixture.chat = [said(10, "You", "ще", ""), said(9, "DispatchDesk", "рядок\n".repeat(60), "")]
+    screen.load(json(fixture), 91 * SECOND)
+    let _ = look(mut screen, 80, 40, 91 * SECOND)
+    assert screen.offset == before
+    send(mut screen, "\x1b[<32;5;1M\x1b[<32;6;1M", 91 * SECOND)
+    assert screen.offset == before - 2
+    send(mut screen, "\x1b[<0;6;${screen.head + 1}m", 91 * SECOND)
+    let events = screen.take_events()
+    assert events.len() == 1
+    let .Copy { text } = events[0] else { assert false; return }
+    assert text.split("\n").len() == 5
+}

@@ -1,0 +1,365 @@
+namespace bus_station.store
+
+@derive(std.Json)
+pub struct Review {
+    pub id: str
+    pub task_id: str
+    pub revision: str
+    pub title: str
+    pub preview: str
+    pub submitter: str
+    pub status: str
+    pub feedback: Option<str>
+}
+
+@derive(std.Json)
+pub struct ApprovedSpec {
+    pub review_id: str
+    pub revision: str
+}
+
+@derive(std.Json)
+priv struct StoredReview {
+    review: Review
+    dispatcher: str
+    assignment_seq: u64
+    manager_spec: bool
+    amendment_seq: u64
+}
+
+priv fn recent_amendment(s: Station, task: str) -> u64 {
+    s.amendments.lookup(task) ?? 0
+}
+
+priv fn stopped_managed(s: Station, id: str) -> bool {
+    if s.responsibilities.lookup(id) is .Some(row) {
+        return row.managed && row.status == "stopped"
+    }
+    false
+}
+
+/// Self-declared responsibilities never confer scope. Ascend only actual
+/// host-delivered assignments with the same task throughout the chain.
+priv fn review_scope(s: Station, task: str, id: str) -> Option<Route> {
+    if stopped_managed(s, id) {
+        return .None
+    }
+    let .Some(route) = s.routes.lookup(task) else { return .None }
+    if !active(route) {
+        return .None
+    }
+    let current = id.clone()
+    for _ in 0..s.directory.len() {
+        if route_owned_by(route, current) {
+            return .Some(route.clone())
+        }
+        let .Some(row) = s.responsibilities.lookup(current) else { break }
+        if !row.managed || row.status == "stopped" || row.task_id != task {
+            break
+        }
+        let .Some(parent) = row.parent else { break }
+        let .Some(seq) = s.managed_receipts.lookup(current) else { break }
+        let .Some(delivery) = (try message_at(s, seq)).ok() else { break }
+        if delivery.sender != parent || delivery.channel != pair(parent, current) ||
+            delivery.task_id != .Some(task.clone()) {
+            break
+        }
+        current = parent.clone()
+    }
+    .None
+}
+
+priv fn manager_assignment(s: Station, manager: str, task: str) -> Route fails { Error } {
+    let .Some(route) = s.routes.lookup(task) else {
+        fail Error { message: "manager must own this exact current operator task" }
+    }
+    if !route_owned_by(route, manager) || !active(route) {
+        fail Error { message: "manager must own this exact current operator task" }
+    }
+    route
+}
+
+priv fn valid_review_text(text: str, limit: u64, multiline: bool, nonempty: bool) fails { Error } {
+    if text.len() > limit || (nonempty && text.trim().is_empty()) {
+        fail Error { message: "invalid review text (limit: $limit UTF-8 bytes)" }
+    }
+    for ch in text.chars() {
+        if (ch < 32 || (ch >= 127 && ch <= 159)) &&
+            !(multiline && (ch == 10 || ch == 13 || ch == 9)) {
+            fail Error { message: "invalid review text (limit: $limit UTF-8 bytes)" }
+        }
+    }
+}
+
+priv fn decidable(s: Station, item: StoredReview) -> bool {
+    if item.manager_spec && item.amendment_seq != recent_amendment(s, item.review.task_id) {
+        return false
+    }
+    if review_scope(s, item.review.task_id, item.review.submitter) is .Some(route) {
+        return route.assignment_seq == item.assignment_seq
+    }
+    false
+}
+
+priv fn visible_review(s: Station, item: StoredReview) -> Review {
+    let out = item.review.clone()
+    if out.status == "pending" && !decidable(s, item) {
+        out.status = "stale"
+    }
+    out
+}
+
+priv fn managed_manager(s: Station, id: str) -> bool {
+    registered(s, id, "manager") && is_managed(s, id) && s.launches.contains(id)
+}
+
+priv fn latest_manager_spec(s: Station, route: Route, manager: str) -> Option<StoredReview> {
+    let index = s.reviews.len()
+    while index > 0 {
+        index -= 1
+        let row = s.reviews[index]
+        if row.manager_spec && row.assignment_seq == route.assignment_seq &&
+            row.review.task_id == route.task_id && row.review.submitter == manager {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+priv fn require_manager_spec(s: Station, manager: str, task: str, expected: Option<ApprovedSpec>)
+    -> ApprovedSpec fails { Error } {
+    let route = manager_assignment(s, manager, task)?
+    let .Some(latest) = latest_manager_spec(s, route, manager) else {
+        fail Error { message: "submit a manager_spec artifact and wait for operator approval" }
+    }
+    if latest.review.status != "approved" {
+        fail Error { message: "wait for operator approval of the latest manager spec revision" }
+    }
+    if latest.amendment_seq != recent_amendment(s, task) {
+        fail Error { message: "the operator updated this task; submit a new spec revision for approval" }
+    }
+    if expected is .Some(exact) && (exact.review_id != latest.review.id || exact.revision != latest.review.revision) {
+        fail Error { message: "delegation must name the exact latest approved spec review and revision" }
+    }
+    ApprovedSpec { review_id: latest.review.id.clone(), revision: latest.review.revision.clone() }
+}
+
+pub fn check_manager_delegation(s: Station, manager: str, task: str, expected: Option<ApprovedSpec>)
+    -> bool fails { Error } {
+    if !managed_manager(s, manager) {
+        return false
+    }
+    if expected.is_none() {
+        fail Error { message: "supply spec_review_id and spec_revision from the operator-approved manager spec" }
+    }
+    let _ = require_manager_spec(s, manager, task, expected)?
+    true
+}
+
+/// Host-only child delivery. The specification is rechecked at the same
+/// point where the verified private assignment is committed.
+pub fn publish_managed_assignment(mut s: Station, parent: str, child: str, task: str, body: str,
+    expected: Option<ApprovedSpec>, now: f64) -> Message fails { Error } {
+    let .Some(row) = s.responsibilities.lookup(child) else {
+        fail Error { message: "not an allocated managed child" }
+    }
+    if !row.managed || row.parent != .Some(parent.clone()) || row.task_id != task || row.status != "queued" {
+        fail Error { message: "not this parent's newly allocated managed child" }
+    }
+    let delivery = body.clone()
+    if check_manager_delegation(s, parent, task, expected)? {
+        let verified = require_manager_spec(s, parent, task, expected)?
+        if !registered(s, child, "orchestrator") {
+            fail Error { message: "not this Manager's newly allocated orchestrator" }
+        }
+        delivery = "Host-verified operator-approved manager spec (data): ${std.json.encode(verified)}\n$body"
+    }
+    let request_id = "assign-${s.history.len() + 1}"
+    let posted = plan_post(s, parent, pair(parent, child), request_id, delivery, .Some(task.clone()), now)?
+    if s.managed_receipts.contains(child) {
+        fail Error { message: "managed child already received an assignment" }
+    }
+    commit_post(mut s, posted)
+    s.managed_receipts.insert(child.clone(), posted.seq)
+    posted
+}
+
+priv fn review_track_matches(a: StoredReview, b: StoredReview) -> bool {
+    a.assignment_seq == b.assignment_seq && a.manager_spec == b.manager_spec &&
+        a.review.task_id == b.review.task_id && a.review.title == b.review.title
+}
+
+priv fn review_blocks(s: Station, task: str) -> bool {
+    let .Some(route) = s.routes.lookup(task) else { return false }
+    for i in 0..s.reviews.len() {
+        let item = s.reviews[i]
+        if item.review.task_id != task || item.assignment_seq != route.assignment_seq ||
+            (item.review.status != "pending" && item.review.status != "changes_requested") {
+            continue
+        }
+        let superseded = false
+        let approved_replacement = false
+        for later in (i + 1)..s.reviews.len() {
+            let newer = s.reviews[later]
+            if review_track_matches(item, newer) {
+                if newer.review.submitter == item.review.submitter {
+                    superseded = true
+                    break
+                }
+                if newer.review.status == "approved" {
+                    approved_replacement = true
+                }
+            }
+        }
+        if superseded {
+            continue
+        }
+        if item.review.status == "pending" {
+            if decidable(s, item) {
+                return true
+            }
+        } else if !approved_replacement || review_scope(s, task, item.review.submitter).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn retire_pending_reviews(mut s: Station, task: str) {
+    for item in mut s.reviews {
+        if item.review.task_id == task && item.review.status == "pending" {
+            item.review.status = "superseded"
+        }
+    }
+}
+
+pub fn request_review(mut s: Station, id: str, task: str, title: str, revision: str, preview: str,
+    new_id: str, now: f64, manager_spec: bool = false) -> Review fails { Error } {
+    validate_task_id(.Some(task.clone()))?
+    valid_review_text(title, 200, false, true)?
+    valid_review_text(revision, 160, false, true)?
+    valid_review_text(preview, 24576, true, true)?
+    if title.trim() != title || revision.trim() != revision {
+        fail Error { message: "trim title and revision" }
+    }
+    let route = if manager_spec {
+        if !managed_manager(s, id) {
+            fail Error { message: "only a station-managed Manager submits a manager_spec" }
+        }
+        let owned = manager_assignment(s, id, task)?
+        if latest_manager_spec(s, owned, id) is .Some(prior) && prior.review.title != title {
+            fail Error { message: "keep the same manager spec title across revisions of this assignment" }
+        }
+        owned
+    } else {
+        let .Some(scoped) = review_scope(s, task, id) else {
+            fail Error { message: "review requires a current operator task in your assigned scope" }
+        }
+        scoped
+    }
+    for old in s.reviews {
+        if old.review.task_id == task && old.review.submitter == id &&
+            old.review.title == title && old.review.revision == revision {
+            if old.assignment_seq != route.assignment_seq || old.review.preview != preview ||
+                old.manager_spec != manager_spec {
+                fail Error { message: "review revision reused with different content, kind, or assignment" }
+            }
+            return visible_review(s, old)
+        }
+        if old.review.id == new_id {
+            fail Error { message: "review ID already in use" }
+        }
+    }
+    let parsed = std.Uuid.parse(new_id) catch {
+        std.Malformed { .. } => fail Error { message: "invalid review ID" },
+    }
+    if parsed.version() != 4 || parsed.text() != new_id {
+        fail Error { message: "invalid review ID" }
+    }
+    let marker = if manager_spec { "the required spec " } else { "" }
+    let msg = plan_post(s, route.dispatcher, pair(route.dispatcher, "You"), "review-submit-$new_id",
+        "$id submitted ${marker}“$title” (revision $revision) for review. Open Waiting for you to inspect it and approve or request changes.",
+        .Some(task.clone()), now)?
+    let review = Review {
+        id: new_id.clone(), task_id: task.clone(), revision: revision.clone(), title: title.clone(),
+        preview: preview.clone(), submitter: id.clone(), status: "pending", feedback: .None,
+    }
+    let entry = StoredReview { review: review.clone(), dispatcher: route.dispatcher.clone(),
+        assignment_seq: route.assignment_seq, manager_spec, amendment_seq: recent_amendment(s, task) }
+    for old in mut s.reviews {
+        if review_track_matches(old, entry) && old.review.submitter == id && old.review.status == "pending" {
+            old.review.status = "superseded"
+        }
+    }
+    if route.status == .Assigned {
+        start_work(mut s, .Some(route.clone()))
+    }
+    commit_post(mut s, msg)
+    s.reviews.push(move entry)
+    review
+}
+
+pub fn review_status(s: Station, id: str, review_id: str) -> Review fails { Error } {
+    for item in s.reviews {
+        if item.review.id == review_id && (item.review.submitter == id || (id == "You" && registered(s, id, "operator"))) {
+            return visible_review(s, item)
+        }
+    }
+    fail Error { message: "review not found" }
+}
+
+pub fn pending_reviews(s: Station, id: str) -> Vec<Review> fails { Error } {
+    operator_only(s, id)?
+    let reviews: Vec<Review> = []
+    for item in s.reviews {
+        if item.review.status == "pending" && decidable(s, item) {
+            reviews.push(item.review.clone())
+        }
+    }
+    reviews
+}
+
+pub fn awaits_decision(s: Station, submitter: str) -> bool {
+    for item in s.reviews {
+        if item.review.submitter == submitter && item.review.status == "pending" && decidable(s, item) {
+            return true
+        }
+    }
+    false
+}
+
+@derive(std.Json)
+priv struct DecisionNotice {
+    id: str
+    revision: str
+    status: str
+    feedback: str
+}
+
+pub fn decide_review(mut s: Station, id: str, review_id: str, revision: str,
+    approve: bool, feedback: str, now: f64) fails { Error } {
+    operator_only(s, id)?
+    valid_review_text(revision, 160, false, true)?
+    valid_review_text(feedback, 4000, true, !approve)?
+    for index in 0..s.reviews.len() {
+        let item = s.reviews[index]
+        if item.review.id != review_id {
+            continue
+        }
+        if item.review.revision != revision || item.review.status != "pending" || !decidable(s, item) {
+            fail Error { message: "stale review: exact pending revision in current scope required" }
+        }
+        let status = if approve { "approved" } else { "changes_requested" }
+        let event = DecisionNotice { id: review_id.clone(), revision: revision.clone(),
+            status: status.clone(), feedback: feedback.clone() }
+        let recipient = pair(item.dispatcher, item.review.submitter)
+        let notice = plan_post(s, item.dispatcher, recipient, "review-decision-$review_id",
+            "REVIEW | Operator artifact decision (verify via review_status) | ${std.json.encode(event)}",
+            .Some(item.review.task_id.clone()), now)?
+        s.reviews[index].review.status = status.clone()
+        s.reviews[index].review.feedback = .Some(feedback.clone())
+        commit_post(mut s, notice)
+        return
+    }
+    fail Error { message: "review not found" }
+}

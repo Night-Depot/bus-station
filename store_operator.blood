@@ -1,0 +1,170 @@
+namespace bus_station.store
+
+@derive(std.Json)
+pub struct PrivateMessage {
+    pub seq: u64
+    pub sender: str
+    pub recipient: str
+    pub body: str
+    pub created: f64
+    pub acknowledged: bool
+    pub task_id: Option<str>
+    pub dispatch_failure: bool
+}
+
+/// The task that an operator message was attached to after it was sent.
+@derive(std.Json)
+pub struct TaskTag {
+    pub seq: u64
+    pub task_id: str
+}
+
+@derive(std.Json)
+pub struct OperatorSnapshot {
+    pub public: PublicSnapshot
+    pub private_messages: Vec<PrivateMessage>
+    pub chat: Vec<Message>
+    /// Tasks and Dispatcher failures of the `chat` rows. A tag comes before
+    /// the row's own task ID.
+    pub chat_tags: Vec<TaskTag>
+    pub chat_failures: Vec<u64>
+    pub tasks: Vec<OperatorTask>
+    pub questions: Vec<OperatorQuestion>
+    pub reviews: Vec<Review>
+    /// Older messages did not fit into this snapshot.
+    pub messages_omitted: bool
+}
+
+/// Message text in one operator snapshot. The newest messages take it first.
+priv const SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024
+
+/// A failure notice that report_dispatch_failure stored. The Dispatcher's own
+/// request ID decides, never the message text.
+priv fn is_dispatch_failure(msg: Message) -> bool {
+    msg.sender == "DispatchDesk" && is_number(std.text.strip_prefix(msg.request_id, "dispatch-failure-") ?? "")
+}
+
+/// The task of a follow-up, or of the question that this message answered.
+priv fn attached_task(s: Station, seq: u64) -> Option<str> {
+    if s.followups.lookup(seq) is .Some(task) {
+        return .Some(task.clone())
+    }
+    for question in s.question_answers.keys_view() {
+        if s.question_answers.lookup(question) == .Some(seq) {
+            return s.history[question - 1].task_id.clone()
+        }
+    }
+    .None
+}
+
+/// Foreground host entry with at most `limit` rows of each kind. This output is never used by the public endpoint.
+pub fn operator_snapshot(s: Station, now: f64, limit: u64) -> OperatorSnapshot fails { Error } {
+    let public_data = collect_public(s, now, 0)
+    public_data.agents = snapshot_agents(s, now, true)
+    let left = SNAPSHOT_BYTES
+    let omitted = false
+    let private_messages: Vec<PrivateMessage> = []
+    let chat: Vec<Message> = []
+    let chat_tags: Vec<TaskTag> = []
+    let chat_failures: Vec<u64> = []
+    let chat_channel = pair("You", "DispatchDesk")
+    let index = s.history.len()
+    while index > 0 {
+        index -= 1
+        let row = s.history[index]
+        let recipient = ""
+        if row.channel != "global" {
+            let parts = row.channel.split(":")
+            let first = parts.get(1) ?? ""
+            let second = parts.get(2) ?? ""
+            recipient = if first == row.sender { second.clone() } else { first.clone() }
+            if s.archived_agents.contains(row.sender) || s.archived_agents.contains(recipient) { continue }
+        }
+        if row.body.len() > left {
+            omitted = true
+            break
+        }
+        left -= row.body.len()
+        if row.channel == "global" {
+            if public_data.global_messages.len() < limit {
+                public_data.global_messages.push(GlobalMessage {
+                    seq: row.seq, sender: row.sender.clone(), body: row.body.clone(), created: row.created,
+                })
+            } else {
+                omitted = true
+            }
+            continue
+        }
+        if private_messages.len() >= limit && chat.len() >= limit {
+            omitted = true
+            continue
+        }
+        if row.channel == chat_channel && chat.len() < limit {
+            chat.push(row.clone())
+            if attached_task(s, row.seq) is .Some(task) {
+                chat_tags.push(TaskTag { seq: row.seq, task_id: task.clone() })
+            }
+            if is_dispatch_failure(row) {
+                chat_failures.push(row.seq)
+            }
+        }
+        if private_messages.len() < limit {
+            let cursor = s.cursors.lookup("$recipient:${row.channel}") ?? 0
+            private_messages.push(PrivateMessage {
+                seq: row.seq, sender: row.sender.clone(), recipient: move recipient,
+                body: row.body.clone(), created: row.created, acknowledged: cursor >= row.seq,
+                task_id: row.task_id.clone(), dispatch_failure: is_dispatch_failure(row),
+            })
+        }
+    }
+    let has_operator = registered(s, "You", "operator")
+    let tasks = if has_operator { operator_tasks(s, "You")? } else { [] }
+    let questions = if has_operator { operator_questions(s, "You")? } else { [] }
+    let reviews = if has_operator { pending_reviews(s, "You")? } else { [] }
+    OperatorSnapshot { public: move public_data, private_messages: move private_messages,
+        chat: move chat, chat_tags: move chat_tags, chat_failures: move chat_failures, tasks: move tasks, questions: move questions, reviews: move reviews,
+        messages_omitted: omitted }
+}
+
+/// Establish the trusted host identities without re-registering them on reload.
+/// A dispatcher with no executing adapter begins offline.
+pub fn start_operator_chat(mut s: Station, now: f64) fails { Error } {
+    if (s.directory.contains("You") && !registered(s, "You", "operator")) ||
+        (s.directory.contains("DispatchDesk") && !registered(s, "DispatchDesk", "dispatcher")) {
+        fail Error { message: "operator chat identities already registered with different roles" }
+    }
+    if !s.directory.contains("You") {
+        register(mut s, "You", "operator", now)?
+    }
+    if !s.directory.contains("DispatchDesk") {
+        register(mut s, "DispatchDesk", "dispatcher", now - 61.0)?
+    }
+}
+
+/// Submit the operator's exact text. The generated task ID belongs to this
+/// draft until Dispatcher assigns it through the ledger.
+pub fn operator_submit(mut s: Station, text: str, now: f64) -> Message fails { Error } {
+    if text.trim().is_empty() || text.len() > 65536 {
+        fail Error { message: "message must contain 1–65536 UTF-8 bytes" }
+    }
+    start_operator_chat(mut s, now)?
+    let seq = s.history.len() + 1
+    let posted = publish(mut s, "You", "operator-$seq", text, .Some("DispatchDesk"), .Some("task-$seq"), now)?
+    touch(mut s, "You", true, now)?
+    posted
+}
+
+/// Host-only Dispatcher intake. The supervisor ACKs after it handles a
+/// delivery, so polling or a new version under `--watch` cannot drop operator work.
+pub fn operator_next_dispatch(s: Station) -> Option<Message> fails { Error } {
+    check_role(s, "DispatchDesk", "dispatcher", "Dispatcher is not registered")?
+    let channel_id = pair("You", "DispatchDesk")
+    let cursor = s.cursors.lookup("DispatchDesk:$channel_id") ?? 0
+    for index in cursor..s.history.len() {
+        let msg = s.history[index]
+        if msg.channel == channel_id && msg.sender == "You" && !is_attached_source(s, msg.seq) {
+            return .Some(msg.clone())
+        }
+    }
+    .None
+}

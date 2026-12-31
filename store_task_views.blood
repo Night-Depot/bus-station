@@ -1,0 +1,181 @@
+namespace bus_station.store
+
+@derive(std.Json)
+priv struct ManagedLaunch {
+    id: str
+    parent: str
+    root: Option<str>
+    local_task: str
+}
+
+@derive(Eq, std.Json)
+pub struct TaskReference {
+    pub provider: str
+    pub origin: str
+    pub repo: str
+    pub kind: str
+    pub number: u64
+}
+
+@derive(std.Json)
+pub struct OperatorTask {
+    pub id: str
+    pub title: str
+    pub owner: str
+    pub status: str
+    pub activity: Option<str>
+    pub agents_active: u64
+    pub agents_launched: u64
+    pub references: Vec<TaskReference>
+}
+
+priv fn launch_root(s: Station, child: str, parent: str, task: str) -> Option<str> {
+    if s.routes.lookup(task) is .Some(route) {
+        if route_owned_by(route, child) || route_owned_by(route, parent) {
+            return .Some(task.clone())
+        }
+    }
+    let inferred: Option<str> = .None
+    for route in s.routes.values_view() {
+        if route_owned_by(route, parent) && active(route) {
+            if inferred.is_some() {
+                return .None
+            }
+            inferred = .Some(route.task_id.clone())
+        }
+    }
+    if inferred.is_some() {
+        return inferred
+    }
+    if s.launches.lookup(parent) is .Some(launch) {
+        return launch.root.clone()
+    }
+    .None
+}
+
+/// Host entry for a launched managed child. Declaring a task ID on an
+/// unrelated identity cannot change its immutable launch context.
+pub fn record_managed_launch(mut s: Station, parent: str, child: str, task: str) fails { Error } {
+    let .Some(row) = s.responsibilities.lookup(child) else {
+        fail Error { message: "not an allocated managed child" }
+    }
+    if !row.managed || row.parent != .Some(parent.clone()) || row.task_id != task {
+        fail Error { message: "not an allocated managed child" }
+    }
+    if !s.launches.contains(child) {
+        let root = launch_root(s, child, parent, task)
+        s.launches.insert(child.clone(), ManagedLaunch {
+            id: child.clone(), parent: parent.clone(), root: move root, local_task: task.clone(),
+        })
+    }
+}
+
+priv fn operator_only(s: Station, id: str) fails { Error } {
+    if id != "You" || !registered(s, id, "operator") {
+        fail Error { message: "operator only" }
+    }
+}
+
+priv fn managed_activity(s: Station, launch: ManagedLaunch) -> str {
+    if s.responsibilities.lookup(launch.id) is .Some(row) {
+        return if row.task_id == launch.local_task { row.status.clone() } else { "working on another task" }
+    }
+    "stopped"
+}
+
+priv fn route_status(status: RouteStatus) -> str {
+    match status {
+        .Assigned => "assigned",
+        .Started => "started",
+        .Returning => "returning",
+        .Returned => "returned",
+        .Blocked => "blocked",
+        .Done => "done",
+    }
+}
+
+/// The display title, counting an update that is about to be attached.
+priv fn task_label(s: Station, route: Route, pending: Option<Message> = .None) -> str fails { Error } {
+    let seqs = followup_seqs(s, route.task_id)
+    if pending is .Some(msg) {
+        seqs.push(msg.seq)
+        seqs.sort()
+    }
+    let updates: Vec<str> = []
+    for seq in seqs.slice(0, std.num.min(seqs.len(), 12)) {
+        if pending is .Some(msg) && msg.seq == seq {
+            updates.push(msg.body.clone())
+        } else {
+            updates.push(message_at(s, seq)?.body.clone())
+        }
+    }
+    let fallback = task_title(message_at(s, route.original_seq)?.body, updates)
+    if title_for_current_assignment(s, route) is .Some(title) {
+        return combine_semantic_title(title, fallback, task_references(s, route.task_id))
+    }
+    fallback
+}
+
+priv fn task_card(s: Station, route: Route) -> OperatorTask fails { Error } {
+    let title = task_label(s, route)?
+    let owner = route.owner.clone() ?? ""
+    let activity: Option<str> = .None
+    if s.responsibilities.lookup(owner) is .Some(row) && row.task_id == route.task_id {
+        activity = .Some(row.status.clone())
+    }
+    let agents_active: u64 = 0
+    let agents_launched: u64 = 0
+    for launch in s.launches.values_view() {
+        if launch.root == .Some(route.task_id.clone()) {
+            agents_launched += 1
+            let status = managed_activity(s, launch)
+            if status == "queued" || status == "running" {
+                agents_active += 1
+            }
+        }
+    }
+    OperatorTask { id: route.task_id.clone(), title: move title, owner: move owner,
+        status: route_status(route.status), activity: move activity, agents_active, agents_launched,
+        references: task_references(s, route.task_id) }
+}
+
+priv fn compare_card_order(a: Route, b: Route) -> Ordering {
+    if active(a) != active(b) {
+        return if active(a) { .Less } else { .Greater }
+    }
+    if a.original_seq > b.original_seq {
+        return .Less
+    }
+    if a.original_seq < b.original_seq {
+        return .Greater
+    }
+    .Equal
+}
+
+pub fn dispatcher_task_cards(s: Station, dispatcher: str) -> Vec<OperatorTask> fails { Error } {
+    check_role(s, dispatcher, "dispatcher", "only Dispatcher can list its chat tasks")?
+    task_cards(s, dispatcher, true)?
+}
+
+priv fn task_cards(s: Station, dispatcher: str, include_archived: bool) -> Vec<OperatorTask> fails { Error } {
+    let ledger: Vec<Route> = []
+    for route in s.routes.values_view() {
+        if route.dispatcher == dispatcher && (include_archived || !s.archived_tasks.contains(route.task_id)) {
+            ledger.push(route.clone())
+        }
+    }
+    ledger.sort_by(compare_card_order)
+    let cards: Vec<OperatorTask> = []
+    for index in 0..std.num.min(25, ledger.len()) {
+        cards.push(task_card(s, ledger[index])?)
+    }
+    cards
+}
+
+pub fn operator_tasks(s: Station, id: str) -> Vec<OperatorTask> fails { Error } {
+    operator_only(s, id)?
+    if !registered(s, "DispatchDesk", "dispatcher") {
+        return []
+    }
+    task_cards(s, "DispatchDesk", false)?
+}

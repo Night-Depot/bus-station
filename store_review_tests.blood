@@ -1,0 +1,54 @@
+namespace bus_station.store
+
+priv const REVIEW_A: str = "7ba61f9d-361b-42ea-a401-7e41b9169b01"
+priv const REVIEW_B: str = "9d426bed-1a49-4d47-bba8-05bb8ca8d00a"
+priv const REVIEW_C: str = "328eafdc-a89f-48c1-b3df-47ccfc95fef0"
+
+test "review decisions require an exact live revision and block completion atomically" {
+    let s = routing_fixture()?
+    let _ = original(mut s, "a")?
+    let _ = assign_root(mut s, "DispatchDesk", "a", "Alpha", .None, 100.0)?
+    let _ = set_responsibility(mut s, "Beta", "same task claim", "a")?
+    assert !(try request_review(mut s, "Beta", "a", "Implementation", "r1", "preview", REVIEW_A, 100.0)).is_ok()
+    let submitted = request_review(mut s, "Alpha", "a", "Implementation", "r1", "secret preview", REVIEW_A, 100.0)?
+    assert submitted.status == "pending"
+    assert request_review(mut s, "Alpha", "a", "Implementation", "r1", "secret preview", REVIEW_B, 100.0)?.id == REVIEW_A
+    assert !(try request_review(mut s, "Alpha", "a", "Implementation", "r1", "changed", REVIEW_B, 100.0)).is_ok()
+    assert !(try review_status(s, "Beta", REVIEW_A)).is_ok()
+    assert !(try decide_review(mut s, "DispatchDesk", REVIEW_A, "r1", true, "", 100.0)).is_ok()
+    assert !(try decide_review(mut s, "You", REVIEW_A, "r0", true, "", 100.0)).is_ok()
+    assert !(try publish(mut s, "Alpha", "done", "DONE | shipped", .Some("DispatchDesk"), .Some("a"), 100.0)).is_ok()
+    let notes = read(s, "You", .Some("DispatchDesk"), 10)?
+    assert !std.json.encode(notes).contains("secret preview")
+    assert pending_reviews(s, "You")?[0].preview == "secret preview"
+    decide_review(mut s, "You", REVIEW_A, "r1", false, "Add tests", 100.0)?
+    assert review_status(s, "Alpha", REVIEW_A)?.status == "changes_requested"
+    assert review_blocks(s, "a")
+    let _ = request_review(mut s, "Alpha", "a", "Implementation", "r2", "tests added", REVIEW_B, 100.0)?
+    decide_review(mut s, "You", REVIEW_B, "r2", true, "", 100.0)?
+    let _ = publish(mut s, "Alpha", "done", "DONE | shipped", .Some("DispatchDesk"), .Some("a"), 100.0)?
+    assert operator_tasks(s, "You")?[0].status == "done"
+}
+
+test "manager spec gates delegation, matches exact revision and expires after amendments" {
+    let s = routing_fixture()?
+    let manager = allocate_child(mut s, "DispatchDesk", "manager", "root", "a", 100.0)?
+    let _ = original(mut s, "a")?
+    let _ = assign_root(mut s, "DispatchDesk", "a", manager, .None, 100.0)?
+    record_managed_launch(mut s, "DispatchDesk", manager, "a")?
+    let spec = ApprovedSpec { review_id: REVIEW_A, revision: "r1" }
+    assert !(try check_manager_delegation(s, manager, "a", .Some(spec.clone()))).is_ok()
+    let _ = request_review(mut s, manager, "a", "Plan", "r1", "planning data", REVIEW_A, 100.0, true)?
+    decide_review(mut s, "You", REVIEW_A, "r1", true, "Looks good", 100.0)?
+    assert check_manager_delegation(s, manager, "a", .Some(spec.clone()))?
+    assert !(try request_review(mut s, manager, "a", "Changed title", "r2", "new", REVIEW_B, 100.0, true)).is_ok()
+    let child = allocate_child(mut s, manager, "orchestrator", "root execution", "a", 100.0)?
+    let delivery = publish_managed_assignment(mut s, manager, child, "a", "Do the work", .Some(spec.clone()), 100.0)?
+    assert delivery.body.contains("Host-verified operator-approved manager spec")
+    assert review_scope(s, "a", child).is_some()
+    let _ = request_review(mut s, child, "a", "Implementation", "r1", "child output", REVIEW_C, 100.0)?
+    assert awaits_decision(s, child)
+    s.amendments.insert("a", 500)
+    assert !(try check_manager_delegation(s, manager, "a", .Some(spec.clone()))).is_ok()
+    assert review_status(s, manager, REVIEW_A)?.status == "approved"
+}

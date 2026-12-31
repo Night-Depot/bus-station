@@ -1,0 +1,313 @@
+namespace bus_station.managed_provider
+
+test "claude result does not confuse an error with a completed turn" {
+    let result = parse_result(.Claude, "{\"result\":\"Hello\",\"session_id\":\"s1\",\"is_error\":false}")?
+    assert result.text == .Some("Hello")
+    assert result.session_id == .Some("s1")
+    assert (try parse_result(.Claude, "{\"result\":\"failed\",\"is_error\":true}")).is_err()
+}
+
+test "codex result needs a completed turn and keeps only the last agent message" {
+    let events = """
+        {"type":"thread.started","thread_id":"thread-1"}
+        {"type":"item.completed","item":{"type":"agent_message","text":"draft"}}
+        {"type":"item.completed","item":{"type":"command_execution","text":"ignored"}}
+        {"type":"item.completed","item":{"type":"agent_message","text":"answer"}}
+        {"type":"turn.completed"}
+        """
+    let result = parse_result(.Codex, events)?
+    assert result.session_id == .Some("thread-1")
+    assert result.text == .Some("answer")
+    assert (try parse_result(.Codex, "{\"type\":\"turn.failed\"}")).is_err()
+    assert (try parse_result(.Codex, "{\"type\":\"thread.started\"}")).is_err()
+}
+
+test "dispatcher process configuration uses scoped MCP and explicit native tool controls" {
+    let config = Config {
+        provider: .Claude, executable: "claude", root: "/tmp/disposable", model: "sonnet",
+        port: 7788, agent: "DispatchDesk", instructions: "fixed policy",
+    }
+    let cmd = command(config, "latest exact operator text")?
+    assert cmd.args.contains("--strict-mcp-config")
+    assert cmd.args.contains("--setting-sources")
+    assert cmd.args[cmd.args.len() - 1] == "latest exact operator text"
+    config.provider = .Codex
+    let cmd = command(config, "latest exact operator text")?
+    assert cmd.args.contains("sandbox_mode=\"read-only\"")
+    assert cmd.args.contains("approval_policy=\"on-request\"")
+    assert cmd.args.contains("--ignore-user-config")
+    config.model = "--untrusted-flag"
+    assert (try command(config, "latest exact operator text")).is_err()
+}
+
+test "coding agents resume one conversation and get only the reference permissions" {
+    let config = Config {
+        provider: .Claude, executable: "claude", root: "/tmp/disposable", model: "opus",
+        port: 7788, agent: "Alpha", instructions: "fixed policy", role: "orchestrator", session: "s1",
+    }
+    let line = std.text.join(command(config, "go")?.args, " ")
+    assert line.starts_with("-p --output-format stream-json --verbose --model opus --strict-mcp-config --mcp-config {\"mcpServers\":{\"bus_station\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:7788/mcp/orchestrator/Alpha\"}}} --permission-prompts none --session-id s1 --max-turns 60 --allowedTools mcp__bus_station__send_private,")
+    assert line.ends_with(",mcp__bus_station__ask_operator --append-system-prompt fixed policy go")
+    assert !line.contains("dangerously") && !line.contains("permission-mode") && !line.contains("Bash") && !line.contains("Edit")
+    config.resumed = true
+    assert std.text.join(command(config, "go")?.args, " ").contains(" --permission-prompts none --resume s1 --max-turns 60 ")
+    config.probe = true
+    assert std.text.join(command(config, "go")?.args, " ") == "-p --output-format stream-json --verbose --model opus --strict-mcp-config --mcp-config {\"mcpServers\":{}} --permission-prompts none --resume s1 --tools  --setting-sources  --max-turns 3 go"
+
+    config.provider = .Codex
+    let common = "--json --skip-git-repo-check --ignore-user-config --model opus -c sandbox_mode=\"read-only\" -c approval_policy=\"on-request\" -c web_search=\"disabled\""
+    assert std.text.join(command(config, "go")?.args, " ") == "exec resume $common s1 go"
+    config.resumed = false
+    assert std.text.join(command(config, "go")?.args, " ") == "exec $common --ephemeral go"
+    config.probe = false
+    let args = command(config, "go")?.args
+    assert args.contains("sandbox_mode=\"workspace-write\"") && args.contains("approval_policy=\"on-request\"")
+    assert args.contains("mcp_servers.bus_station.url=\"http://127.0.0.1:7788/mcp/orchestrator/Alpha\"")
+    assert !args.contains("--ephemeral") && !args.contains("resume")
+}
+
+test "only a coding Claude turn with an approval turn may ask the operator" {
+    let config = Config {
+        provider: .Claude, executable: "claude", root: "/tmp/disposable", model: "opus", port: 7788, agent: "Alpha",
+        instructions: "policy", role: "worker", session: "s1", approval: "token-1", environment: ["PATH=/fixture"],
+    }
+    let asking = command(config, "go")?
+    let line = std.text.join(asking.args, " ")
+    assert line.contains("\"operator_approval\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:7788/approval/token-1\",\"timeout\":3900000}}}")
+    assert line.contains(" --permission-prompts host --permission-prompt-tool mcp__operator_approval__permission_prompt --disallowedTools AskUserQuestion,EnterPlanMode,ExitPlanMode --session-id s1 ")
+    assert !line.contains("--permission-prompts none") && !line.contains("dangerously")
+    // The prompt tool itself is not an allowed tool of the agent.
+    assert !AGENT_TOOLS.contains("operator_approval")
+    assert asking.env == .Some(["PATH=/fixture"])
+    for (role, probe, approval) in [("dispatcher", false, "token-1"), ("worker", true, "token-1"), ("worker", false, "")] {
+        config.role = role.clone()
+        config.probe = probe
+        config.approval = approval.clone()
+        let quiet = command(config, "go")?
+        assert std.text.join(quiet.args, " ").contains(" --permission-prompts none ") && quiet.env.is_none()
+        assert !std.text.join(quiet.args, " ").contains("operator_approval")
+    }
+    config.provider = .Codex
+    config.approval = "token-1"
+    assert !std.text.join(command(config, "go")?.args, " ").contains("approval/")
+}
+
+test "a coding Codex turn asks through its hook and gets the token in its environment" {
+    let config = Config {
+        provider: .Codex, executable: "codex", root: "/tmp/disposable", model: "gpt", port: 7788, agent: "Alpha",
+        instructions: "policy", role: "worker", session: "s1", approval: "token-1", environment: ["PATH=/fixture"], hook: ["-c", "hooks=fixture"],
+    }
+    let asking = command(config, "go")?
+    assert asking.env == .Some(["PATH=/fixture", "BUS_STATION_APPROVAL_TOKEN=token-1"])
+    let line = std.text.join(asking.args, " ")
+    assert line.ends_with(" -c hooks=fixture go") && line.contains("--ignore-user-config") && !line.contains("token-1") && !line.contains("dangerously")
+    config.resumed = true
+    assert std.text.join(command(config, "go")?.args, " ").ends_with(" -c hooks=fixture s1 go")
+    for (role, probe, approval, hook) in [("dispatcher", false, "token-1", "hooks=fixture"), ("worker", true, "token-1", "hooks=fixture"),
+        ("worker", false, "", "hooks=fixture"), ("worker", false, "token-1", "")] {
+        config.role = role.clone()
+        config.probe = probe
+        config.approval = approval.clone()
+        config.hook = if hook.is_empty() { [] } else { ["-c", hook.clone()] }
+        let quiet = command(config, "go")?
+        assert !asks_operator(config) && quiet.env.is_none() && !quiet.args.contains("hooks=fixture")
+    }
+}
+
+test "time spent waiting for the operator does not use up a turn" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let config = Config {
+            provider: .Claude, executable: "/bin/cat", root: "/", model: "haiku", port: 1, agent: "Alpha", instructions: "policy",
+        }
+        let turn = Turn.start(config, "prompt", 0)?
+        defer { Turn.abort(move turn) }
+        assert !(turn.pump(60000)? is .Failed("Claude turn exceeded its time limit"))
+        assert turn.pump()? is .Failed("Claude turn exceeded its time limit")
+    }
+}
+
+test "a failed exit reports Claude's own reason before a generic one" {
+    let limited = "{\"subtype\":\"error_max_turns\",\"is_error\":true}"
+    assert conclude(.Claude, .Code { code: 1 }, limited) is .Failed(reason) && reason.contains("tool-turn limit")
+    let complete = "{\"result\":\"Hello\"}"
+    assert conclude(.Claude, .Code { code: 1 }, complete) is .Failed(reason) && reason == "Claude turn failed; inspect CLI permissions"
+    assert conclude(.Claude, .Code { code: 0 }, "not json") is .Failed(reason) && reason.contains("check login")
+    assert conclude(.Codex, .Signal { number: 9 }, "") is .Failed(reason) && reason.starts_with("Codex returned no completed turn")
+    assert conclude(.Claude, .Code { code: 0 }, complete) is .Finished(result) && result.text == .Some("Hello")
+}
+
+priv fn wait_for_failure(executable: str, timeout_ms: u64) -> str needs { std.sys.Clock, bus_station.carried.Children } {
+    let config = Config {
+        provider: .Claude, executable: executable.clone(), root: "/", model: "haiku",
+        port: 1, agent: "DispatchDesk", instructions: "policy",
+    }
+    let turn = Turn.start(config, "prompt", timeout_ms) catch {
+        std.sys.IoError { .. } => return "did not start",
+        Error { message } => return message,
+    }
+    defer { Turn.abort(move turn) }
+    loop {
+        let progress = turn.pump() ?? .Failed("pipe failure")
+        for line in turn.take_lines() { assert line.text.len() <= STEP_LIMIT }
+        match progress {
+            .Running => (),
+            .Finished(_) => return "finished",
+            .Failed(reason) => return reason.clone(),
+        }
+    }
+}
+
+test "endless output and an elapsed deadline both end a turn" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let folder = std.test.TempDir.with_prefix("endless")?
+        defer std.test.TempDir.close_quiet(move folder)
+        // Not `yes` itself: GNU's reads the arguments of a turn as options.
+        let endless = folder.join("claude")?
+        std.sys.write_text(endless, "#!/bin/sh\nexec yes\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["700", endless.clone()]
+        let _ = std.sys.Process.run(chmod)?
+        // Many lines never end a turn; only its time does.
+        assert wait_for_failure(endless, 300) == "Claude turn exceeded its time limit"
+        assert wait_for_failure(endless, 0) == "Claude turn exceeded its time limit"
+        assert wait_for_failure("/nonexistent/claude", 60000) == "did not start"
+    }
+}
+
+priv fn tail_of(text: str) -> Tail {
+    let tail = Tail { bytes: std.bytes.Bytes.new() }
+    tail.bytes.push_str(text)
+    tail
+}
+
+test "events come line by line and plain text comes together" {
+    let tail = tail_of("{\"a\":1}\nplain\ntext\n\n{\"b\":2}\nunfin")
+    let lines: Vec<Line> = []
+    split_lines(mut tail, false, false, mut lines)
+    assert lines.map({ line => line.text.clone() }) == ["{\"a\":1}", "plain\ntext", "{\"b\":2}"]
+    tail.bytes.push_str("ished")
+    split_lines(mut tail, false, true, mut lines)
+    assert lines.len() == 4 && lines[3].text == "unfinished" && lines[3].piece == 0 && tail.bytes.is_empty()
+}
+
+test "an overlong line comes in numbered pieces and never cuts a token" {
+    let long = "x ".repeat(LINE_LIMIT / 2 - 10)
+    let token = "0123456789abcdef0123456789abcdef"
+    let tail = tail_of("$long$token")
+    let lines: Vec<Line> = []
+    split_lines(mut tail, true, false, mut lines)
+    assert lines.len() == 1 && lines[0].piece == 1 && lines[0].text == long
+    tail.bytes.push_str(" end\nnext\n")
+    split_lines(mut tail, true, false, mut lines)
+    assert lines.len() == 3 && lines[1].piece == 2 && lines[1].text == "$token end" && lines[2].piece == 0
+}
+
+test "a long stream keeps only the events that decide the result" {
+    let digest = Digest {}
+    note_event(mut digest, .Claude, "{\"type\":\"system\",\"subtype\":\"init\"}")
+    note_event(mut digest, .Claude, "{\"type\":\"assistant\",\"result\":\"not this\"}")
+    note_event(mut digest, .Claude, "{\"type\":\"result\",\"result\":\"Hello\"}")
+    assert parse_result(.Claude, "${digest.session}\n${digest.message}\n${digest.end}")?.text == .Some("Hello")
+    digest = Digest {}
+    note_event(mut digest, .Codex, "{\"type\":\"turn.failed\"}")
+    note_event(mut digest, .Codex, "{\"type\":\"turn.completed\"}")
+    assert digest.end.contains("turn.failed")
+}
+
+test "a turn with a schema prints one result at its end" {
+    let config = Config {
+        provider: .Claude, executable: "claude", root: "/tmp/disposable", model: "opus", port: 7788, agent: "Alpha", instructions: "policy", schema: "{}",
+    }
+    assert std.text.join(command(config, "go")?.args, " ").starts_with("-p --output-format json --json-schema {} --model opus ")
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("schema")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // Without a `type`, over several lines and with something on stderr.
+        let script = dir.join("claude")?
+        std.sys.write_text(script, "#!/bin/sh\necho careful >&2\nprintf '{\"session_id\":\"s\",\\n\"structured_output\":{\"a\":1}}\\n'\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["700", script.clone()]
+        let _ = std.sys.Process.run(chmod)?
+        config.executable = move script
+        config.root = "/"
+        let turn = Turn.start(config, "prompt")?
+        defer { Turn.abort(move turn) }
+        let lines: Vec<Line> = []
+        loop {
+            let progress = turn.pump()?
+            lines.append_move(turn.take_lines())
+            match progress {
+                .Running => (),
+                .Failed(reason) => assert reason == "",
+                .Finished(result) => {
+                    assert result.structured == .Some("{\"a\":1}")
+                    break
+                },
+            }
+        }
+        assert lines.len() == 2 && lines[0].stderr && lines[0].text == "careful"
+        assert lines[1].text == "{\"session_id\":\"s\",\n\"structured_output\":{\"a\":1}}\n"
+    }
+}
+
+test "a saved tail keeps half a character" {
+    let tail = tail_of("caf\u{e9}")
+    let whole = tail.bytes.len()
+    let half = Tail { bytes: std.bytes.Bytes.new(), piece: 3 }
+    half.bytes.push_bytes(tail.bytes.view_range(0, whole - 1))
+    let next = restore_tail(std.json.decode<SavedTail>(std.json.encode(save_tail(half)))?)
+    assert next.piece == 3 && next.bytes.len() == whole - 1 && next.bytes.byte(whole - 2) == tail.bytes.byte(whole - 2)
+}
+
+test "native image input reaches Claude and Codex without embedding bytes in arguments" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("provider-image")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let script = dir.join("provider")?
+        std.sys.write_text(script, r#"#!/bin/sh
+case "$1" in
+  -p)
+    IFS= read -r request
+    case "$request" in
+      *'"type":"image"'*'"media_type":"image/png"'*'"data":"dGVzdA=="'*'"data":"c2Vjb25k"'*) ;;
+      *) exit 1 ;;
+    esac
+    printf '%s\n' '{"type":"result","result":"ready"}'
+    ;;
+  exec)
+    while [ "$#" -gt 0 ] && [ "$1" != --image ]; do shift; done
+    [ "$#" -gt 3 ] && [ "$(cat "$2")" = test ] && [ "$3" = --image ] && [ "$(cat "$4")" = second ] || exit 1
+    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"ready"}}' '{"type":"turn.completed"}'
+    ;;
+esac
+"#)?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["700", script.clone()]
+        let _ = std.sys.Process.run(chmod)?
+        for provider in [Provider.Claude, Provider.Codex] {
+            let config = Config {
+                provider, executable: script.clone(), root: "/", model: "fixture",
+                port: 7788, agent: "DispatchDesk", role: "dispatcher", schema: "{}", instructions: "",
+            }
+            let turn = Turn.start_image(config, "inspect", 5000, ["dGVzdA==", "c2Vjb25k"])?
+            defer { Turn.abort(move turn) }
+            loop {
+                let _ = turn.child.read_within(mut turn.output.bytes, 10_000_000) catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => 0,
+                    err => fail err,
+                }
+                match turn.pump()? {
+                    .Running => (),
+                    .Failed(reason) => {
+                        for line in turn.take_lines() { std.sys.Stdio.eprintln(line.text) }
+                        assert reason == ""
+                    },
+                    .Finished(result) => {
+                        assert result.text == .Some("ready")
+                        break
+                    },
+                }
+            }
+        }
+    }
+}

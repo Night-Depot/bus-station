@@ -1,0 +1,451 @@
+/// Manual station routes backed by the resident state store and Blood MCP session engine.
+namespace bus_station.protocol
+
+priv struct Session {
+    role: str,
+    agent: str,
+    used: u64,
+    // The request that opened the session.
+    hello: str,
+    mcp: mcp.Session,
+}
+
+priv struct Wait {
+    connection: http.ConnId,
+    token: str,
+    call: mcp.CallId,
+    peer: Option<str>,
+    limit: u64,
+    deadline: u64,
+}
+
+@derive(std.Json)
+priv struct Join {
+    identity: str,
+}
+
+@derive(std.Json)
+priv struct Events {
+    station_id: str,
+    messages: Vec<bus_station.store.Event>,
+}
+
+priv const MAX_SESSIONS: u64 = 1024
+priv const SESSION_IDLE_MS: u64 = 300_000
+
+pub struct StationApp {
+    priv station: bus_station.store.Station,
+    priv sessions: Map<str, Session>,
+    priv pending: Vec<Wait>,
+    priv closing: Vec<http.ConnId>,
+    priv station_id: str,
+    priv session_prefix: str,
+    priv sequence: u64,
+    priv instructions: str,
+    priv integration_enabled: bool = false,
+    priv edits: Vec<EditJob> = [],
+    priv edit_results: Vec<bus_station.transport.Delivery> = [],
+    priv completions: Vec<CompletionJob> = [],
+    priv approvals: bus_station.approvals.Ledger,
+    priv prompts: Vec<Prompt> = [],
+    // Permission requests of the lab's simulated agents.
+    priv mock_calls: Vec<MockCall> = [],
+    priv settings: bus_station.model_config.Settings,
+    // What each managed agent runs with. Workers inherit it.
+    priv agent_models: Map<str, bus_station.model_config.Model>,
+    // Earlier operator messages that belong to a task, as JSON.
+    priv handoffs: Map<str, str>,
+    priv images: Map<str, Vec<str>> = Map.new(),
+    // What each managed agent was given, for the operator only.
+    priv prompted: Map<str, bus_station.dashboard.AgentPrompts> = Map.new(),
+    priv refining: bool = false,
+    priv titles: Vec<TitleRequest> = [],
+    // The program is about to be replaced.
+    priv holding: bool = false,
+    // Records nothing before start_log.
+    pub log: bus_station.session_log.Log = bus_station.session_log.Log.new(),
+}
+
+pub fn StationApp.new(instructions: str, station_id: str, session_prefix: str) -> StationApp {
+    StationApp {
+        station: bus_station.store.Station.new(),
+        sessions: Map.new(),
+        pending: [],
+        closing: [],
+        station_id: station_id.clone(),
+        session_prefix: session_prefix.clone(),
+        sequence: 0,
+        instructions: instructions.clone(),
+        approvals: bus_station.approvals.Ledger.new(),
+        settings: bus_station.model_config.Settings.haiku(),
+        agent_models: Map.new(),
+        handoffs: Map.new(),
+    }
+}
+
+/// Public, agent-safe snapshot for tools outside the foreground operator view.
+pub fn StationApp.snapshot(app: StationApp, now: f64, limit: u64) -> bus_station.store.PublicSnapshot
+    fails { bus_station.store.Error } {
+    bus_station.store.public_snapshot(app.station, now, limit)?
+}
+
+priv fn response(status: u16, body: str = "") -> bus_station.transport.Action {
+    .Reply(bus_station.transport.Response { status, body: body.clone() })
+}
+
+priv fn json<T: std.Json>(value: T) -> bus_station.transport.Action {
+    json_response(std.json.encode(value))
+}
+
+priv fn json_response(text: str, token: Option<str> = .None) -> bus_station.transport.Action {
+    let headers: Vec<bus_station.transport.Header> = [
+        bus_station.transport.Header { name: "content-type", value: "application/json" },
+    ]
+    if token is .Some(id) {
+        headers.push(bus_station.transport.Header { name: "mcp-session-id", value: id.clone() })
+    }
+    .Reply(bus_station.transport.Response { status: 200, headers: move headers, body: text.clone() })
+}
+
+priv fn outbound(mut session: mcp.Session) -> str {
+    let replies = session.take_outbound()
+    if replies.is_empty() { return "" }
+    replies[0].bytes.to_str() ?? ""
+}
+
+priv fn build_session(app: StationApp, agent: str) -> mcp.Session fails { mcp.Error } {
+    let cfg = mcp.Session.Config.new("bus-station", "0.9.4")
+    cfg.instructions = .Some(if bus_station.store.is_managed(app.station, agent) { bus_station.MANAGED_PROTOCOL.clone() } else { app.instructions.clone() })
+    mcp.Session.new(move cfg, catalog()?)?
+}
+
+priv fn endpoint_role(role: str) -> bool {
+    role == "worker" || role == "orchestrator" || role == "manager" || role == "dispatcher"
+}
+
+priv fn query_value(query: str, key: str) -> Option<str> {
+    let pairs = http.parse_query_pairs(query) ?? []
+    for pair in pairs {
+        let (name, value) = pair
+        if name == key { return .Some(value.clone()) }
+    }
+    .None
+}
+
+priv fn join(mut app: StationApp, req: bus_station.transport.Request, query: str, now: bus_station.transport.Time) -> bus_station.transport.Action {
+    if req.method != "POST" { return response(405) }
+    let role = query_value(query, "role") ?? ""
+    if !endpoint_role(role) { return response(400, "invalid role") }
+    let identity = bus_station.store.allocate_name(mut app.station, role, now.wall_seconds) catch {
+        e => return response(503, e.message),
+    }
+    json(Join { identity })
+}
+
+priv fn events(mut app: StationApp, req: bus_station.transport.Request, role: str, agent: str, now: bus_station.transport.Time) -> bus_station.transport.Action {
+    if req.method != "GET" { return response(405) }
+    if !endpoint_role(role) || !bus_station.store.valid_identity(agent) { return response(400) }
+    if !bus_station.store.registered(app.station, agent, role) { return response(404, "identity not registered in this station") }
+    let messages = bus_station.store.pending_events(mut app.station, agent, now.wall_seconds) catch {
+        e => return response(400, e.message),
+    }
+    json(Events { station_id: app.station_id.clone(), messages: move messages })
+}
+
+priv fn dashboard(app: StationApp, req: bus_station.transport.Request, query: str, now: bus_station.transport.Time) -> bus_station.transport.Action {
+    if req.method != "GET" { return response(405) }
+    let text = query_value(query, "limit") ?? "10"
+    let limit = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return response(400) }
+    let snap = app.snapshot(now.wall_seconds, limit) catch { e => return response(400, e.message) }
+    json(snap)
+}
+
+/// A client that exits without DELETE would keep its session forever.
+priv fn drop_idle_sessions(mut app: StationApp, now_ms: u64) {
+    let waiting: Set<str> = Set.new()
+    for wait in app.pending { waiting.insert(wait.token.clone()) }
+    for edit in app.edits { waiting.insert(edit.token.clone()) }
+    for job in app.completions { waiting.insert(job.token.clone()) }
+    for token in app.sessions.keys() {
+        if waiting.contains(token) { continue }
+        if app.sessions.remove(token) is .Some(session) && now_ms - session.used < SESSION_IDLE_MS {
+            app.sessions.insert(token.clone(), move session)
+        }
+    }
+}
+
+priv fn initialize(mut app: StationApp, role: str, agent: str, req: bus_station.transport.Request, now: bus_station.transport.Time) -> bus_station.transport.Action {
+    if app.sessions.len() >= MAX_SESSIONS { drop_idle_sessions(mut app, now.monotonic_ms) }
+    if app.sessions.len() >= MAX_SESSIONS { return response(503, "too many local sessions") }
+    let session = build_session(app, agent) catch { e => return response(500, e.message) }
+    let _ = session.feed(std.bytes.of_str(req.body))
+    let text = outbound(mut session)
+    if session.phase() is .Uninitialized {
+        if text.is_empty() { return response(400, "initialize required") }
+        return json_response(text)
+    }
+    bus_station.store.register(mut app.station, agent, role, now.wall_seconds) catch {
+        e => return response(409, e.message),
+    }
+    if app.sequence == std.u64.MAX { return response(503, "local session IDs exhausted") }
+    app.sequence += 1
+    let token = "${app.session_prefix}-${app.sequence}"
+    app.sessions.insert(token.clone(), Session { role: role.clone(), agent: agent.clone(), used: now.monotonic_ms, hello: req.body.clone(), mcp: move session })
+    json_response(text, .Some(token))
+}
+
+/// Names the wrong field, so that the agent can repair its call.
+priv fn bad_arguments(bad: std.json.Bad) -> mcp.Tool.Result {
+    let reason = if bad.found is .Missing && bad.field is .Some(name) { "missing field `$name`" } else { bad.format() }
+    mcp.Tool.Result.error("invalid tool arguments: $reason")
+}
+
+priv fn call_result(mut station: bus_station.store.Station, agent: str, call: mcp.Tool.Call, now: f64) -> mcp.Tool.Result {
+    invoke(mut station, agent, call, now) catch {
+        std.json.Bad { at, field, expected, found } => bad_arguments(std.json.Bad { at, field, expected, found }),
+        bus_station.store.Error { message } => mcp.Tool.Result.error(message),
+        mcp.Error { message, .. } => mcp.Tool.Result.error(message),
+    }
+}
+
+priv fn read_wait(station: bus_station.store.Station, agent: str, peer: Option<str>, limit: u64, expired: bool) -> Option<mcp.Tool.Result> {
+    let page = bus_station.store.read(station, agent, peer, limit) catch {
+        e => return .Some(mcp.Tool.Result.error(e.message)),
+    }
+    let empty = page.messages.is_empty()
+    if empty && !expired { return .None }
+    let result = mcp.Tool.Result.structured(wait_result(move page, empty && expired)) catch {
+        e => mcp.Tool.Result.error(e.message),
+    }
+    .Some(result)
+}
+
+priv fn wait_call(mut app: StationApp, mut session: Session, token: str, connection: http.ConnId, call: mcp.Tool.Call, now: bus_station.transport.Time) -> bool {
+    let args = call.decode<WaitArgs>() catch {
+        std.json.Bad { .. } => {
+            let _ = session.mcp.reply_tool(call.id, mcp.Tool.Result.error("invalid wait arguments"))
+            return false
+        },
+    }
+    if args.timeout_ms > 30000 {
+        let _ = session.mcp.reply_tool(call.id, mcp.Tool.Result.error("timeout_ms must be 0–30000"))
+        return false
+    }
+    if read_wait(app.station, session.agent, args.peer, args.limit, args.timeout_ms == 0 || app.holding) is .Some(result) {
+        let _ = session.mcp.reply_tool(call.id, move result)
+        return false
+    }
+    app.pending.push(Wait {
+        connection,
+        token: token.clone(),
+        call: call.id,
+        peer: args.peer.clone(),
+        limit: args.limit,
+        deadline: now.monotonic_ms + args.timeout_ms,
+    })
+    true
+}
+
+priv fn remove_waits(mut app: StationApp, token: str, call: Option<mcp.CallId>) {
+    let remaining: Vec<Wait> = []
+    for pending in app.pending {
+        if pending.token == token && (call.is_none() || call == .Some(pending.call)) {
+            app.closing.push(pending.connection)
+        } else {
+            remaining.push(pending.clone())
+        }
+    }
+    app.pending = move remaining
+    let edits: Vec<EditJob> = []
+    for edit in app.edits {
+        if edit.token == token && (call.is_none() || call == .Some(edit.call)) {
+            app.closing.push(edit.connection)
+        } else {
+            edits.push(edit.clone())
+        }
+    }
+    app.edits = move edits
+    let completions: Vec<CompletionJob> = []
+    for job in app.completions {
+        if job.token == token && (call.is_none() || call == .Some(job.call.id)) {
+            app.closing.push(job.connection)
+        } else {
+            completions.push(job.clone())
+        }
+    }
+    app.completions = move completions
+}
+
+priv fn process_mcp(mut app: StationApp, mut session: Session, token: str, connection: http.ConnId,
+    req: bus_station.transport.Request, now: bus_station.transport.Time) -> bus_station.transport.Action {
+    let deferred = false
+    let event = session.mcp.feed(std.bytes.of_str(req.body))
+    if event is .Some(value) {
+        match value {
+            .CallTool { call } => {
+                bus_station.store.touch(mut app.station, session.agent, true, now.wall_seconds) ?? ()
+                if call.name == "wait_messages" {
+                    if !(req.header("accept") ?? "").contains("text/event-stream") {
+                        let _ = session.mcp.reply_tool(call.id, mcp.Tool.Result.error("wait_messages requires text/event-stream"))
+                    } else {
+                        deferred = wait_call(mut app, mut session, token, connection, call, now)
+                    }
+                } else if call.name == "apply_file" {
+                    deferred = queue_edit(mut app, mut session, token, connection, call)
+                } else if call.name == "spawn_agent" {
+                    let _ = session.mcp.reply_tool(call.id, spawn_agent(mut app, session.agent, call, now.wall_seconds))
+                } else if queue_completion(mut app, session.agent, token, connection, call) {
+                    deferred = true
+                } else {
+                    let result = call_result(mut app.station, session.agent, call, now.wall_seconds)
+                    let _ = session.mcp.reply_tool(call.id, move result)
+                }
+            },
+            .Cancelled { call, .. } => {
+                if call.is_some() { remove_waits(mut app, token, call) }
+            },
+            _ => (),
+        }
+    }
+    bus_station.store.touch(mut app.station, session.agent, false, now.wall_seconds) ?? ()
+    if deferred { return .Stream }
+    let text = outbound(mut session.mcp)
+    if text.is_empty() { response(202) } else { json_response(text) }
+}
+
+priv fn mcp_route(mut app: StationApp, connection: http.ConnId, req: bus_station.transport.Request, role: str, agent: str,
+    now: bus_station.transport.Time) -> bus_station.transport.Action {
+    if !endpoint_role(role) || !bus_station.store.valid_identity(agent) { return response(400) }
+    if req.method != "POST" && req.method != "GET" && req.method != "DELETE" {
+        return response(405)
+    }
+    if req.method == "POST" && !(req.header("content-type") ?? "").starts_with("application/json") {
+        return response(415)
+    }
+    let token = req.header("mcp-session-id")
+    let .Some(session_id) = token else {
+        if req.method != "POST" { return response(404) }
+        return initialize(mut app, role, agent, req, now)
+    }
+    let .Some(session) = app.sessions.remove(session_id) else { return response(404) }
+    session.used = now.monotonic_ms
+    let drop_session = session.role == role && session.agent == agent && req.method == "DELETE"
+    let result = if session.role != role || session.agent != agent {
+        response(404)
+    } else if drop_session {
+        remove_waits(mut app, session_id, .None)
+        response(200)
+    } else if req.method == "GET" {
+        response(405)
+    } else {
+        process_mcp(mut app, mut session, session_id, connection, req, now)
+    }
+    if !drop_session { app.sessions.insert(session_id, move session) }
+    result
+}
+
+impl bus_station.transport.App for StationApp {
+    fn dispatch(mut app: Self, connection: http.ConnId, req: bus_station.transport.Request, now: bus_station.transport.Time) -> bus_station.transport.Action {
+        let question = req.target.find("?") ?? req.target.len()
+        let path = req.target[0..question].clone()
+        let query = if question < req.target.len() { req.target[question + 1..req.target.len()].clone() } else { "" }
+        if path == "/join" { return join(mut app, req, query, now) }
+        if path == "/dashboard" { return dashboard(app, req, query, now) }
+        let parts = path.split("/")
+        if parts.len() == 3 && parts[0] == "" && parts[1] == "approval" {
+            return approval_route(mut app, connection, req, parts[2], now)
+        }
+        if parts.len() != 4 || parts[0] != "" { return response(404) }
+        match parts[1] {
+            "events" => events(mut app, req, parts[2], parts[3], now),
+            "approval" => if parts[3] == "codex" { hook_route(mut app, connection, req, parts[2], now) } else { response(404) },
+            "mcp" => mcp_route(mut app, connection, req, parts[2], parts[3], now),
+            _ => response(404),
+        }
+    }
+
+    fn tick(mut app: Self, now: bus_station.transport.Time) -> Vec<bus_station.transport.Delivery> {
+        let deliveries = std.mem.take(mut app.edit_results)
+        for id in app.closing {
+            deliveries.push(bus_station.transport.Delivery { connection: id, data: "" })
+        }
+        app.closing.clear()
+        let remaining: Vec<Wait> = []
+        for pending in app.pending {
+            if app.sessions.remove(pending.token) is .Some(session) {
+                let expired = app.holding || now.monotonic_ms >= pending.deadline
+                if read_wait(app.station, session.agent, pending.peer, pending.limit, expired) is .Some(result) {
+                    session.used = now.monotonic_ms
+                    let status = session.mcp.reply_tool(pending.call, move result)
+                    let text = if status is .Queued { outbound(mut session.mcp) } else { "" }
+                    deliveries.push(bus_station.transport.Delivery { connection: pending.connection, data: text })
+                } else {
+                    remaining.push(pending.clone())
+                }
+                app.sessions.insert(pending.token.clone(), move session)
+            }
+        }
+        app.pending = move remaining
+        finish_prompts(mut app, mut deliveries, now.monotonic_ms)
+        deliveries
+    }
+
+    fn disconnected(mut app: Self, connection: http.ConnId, now: bus_station.transport.Time) {
+        withdraw_prompts(mut app, connection, now.monotonic_ms)
+        let edits: Vec<EditJob> = []
+        for edit in app.edits {
+            if edit.connection != connection {
+                edits.push(edit.clone())
+            } else if app.sessions.remove(edit.token) is .Some(session) {
+                let _ = session.mcp.reply_tool(edit.call, mcp.Tool.Result.error("client disconnected"))
+                let _ = session.mcp.take_outbound()
+                app.sessions.insert(edit.token.clone(), move session)
+            }
+        }
+        app.edits = move edits
+        let completions: Vec<CompletionJob> = []
+        for job in app.completions {
+            if job.connection != connection {
+                completions.push(job.clone())
+            } else if app.sessions.remove(job.token) is .Some(session) {
+                let _ = session.mcp.reply_tool(job.call.id, mcp.Tool.Result.error("client disconnected"))
+                let _ = session.mcp.take_outbound()
+                app.sessions.insert(job.token.clone(), move session)
+            }
+        }
+        app.completions = move completions
+        let remaining: Vec<Wait> = []
+        for pending in app.pending {
+            if pending.connection == connection {
+                if app.sessions.remove(pending.token) is .Some(session) {
+                    let _ = session.mcp.reply_tool(pending.call, mcp.Tool.Result.error("client disconnected"))
+                    let _ = session.mcp.take_outbound()
+                    app.sessions.insert(pending.token.clone(), move session)
+                }
+            } else {
+                remaining.push(pending.clone())
+            }
+        }
+        app.pending = move remaining
+    }
+}
+
+priv fn identifier() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let random = std.sys.Random.bytes(16)?
+    let bytes = std.bytes.Bytes.new()
+    for value in random { bytes.push_hex(value.to_u64(), 2, .Lower) }
+    bytes.to_str() ?? ""
+}
+
+pub fn StationApp.with_runtime_ids() -> StationApp needs { std.sys.Random } fails { std.os.Errno } {
+    StationApp.new(bus_station.AGENT_PROTOCOL, identifier()?, identifier()?)
+}
+
+/// Let agents replace files below one integration directory. The host calls
+/// `run_integration` after each turn.
+pub fn StationApp.enable_integration(mut app: StationApp) { app.integration_enabled = true }
+
+pub fn StationApp.run_integration(mut app: StationApp, root: std.os.DirFd)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    run_edits(mut app, root)
+}

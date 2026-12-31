@@ -1,0 +1,204 @@
+namespace bus_station.protocol
+
+priv fn told(app: StationApp) -> str fails { bus_station.store.Error } { operator_chat(app)?[0].body.clone() }
+
+/// Send one operator message and apply what the model answered to it.
+priv fn say(mut app: StationApp, text: str, answer: str, now: f64) -> bus_station.store.Message
+    fails { bus_station.store.Error } {
+    let msg = app.operator_submit(text, now)?
+    let dialogue = open_dialogue(app, msg)?
+    apply_decision(mut app, msg, dialogue, read_decision(answer), Set.new(), Set.new(), now)?
+    msg
+}
+
+priv fn managed_app(now: f64) -> StationApp fails { bus_station.store.Error } {
+    let app = StationApp.new("guide", "station", "session")
+    bus_station.store.start_operator_chat(mut app.station, now)?
+    let _ = bus_station.store.set_responsibility(mut app.station, DISPATCHER, "Route", "routing")?
+    bus_station.store.mark_managed(mut app.station, DISPATCHER)?
+    app
+}
+
+test "only a complete decision with its own fields is accepted" {
+    for text in [
+        "", "hello", "[]", "{}", "{\"action\":\"other\"}", "{\"action\":\"update\"}", "{\"action\":\"update\",\"task\":\"1\"}",
+        "{\"action\":\"update\",\"task\":-1}", "{\"action\":\"broadcast\",\"text\":\"my own words\"}", "{\"action\":\"answer\",\"task\":1}",
+        "{\"action\":\"new\"}", "{\"action\":\"new\",\"role\":\"worker\"}", "{\"action\":\"new\",\"role\":\"manager\",\"extra\":1}",
+        "{\"action\":\"reply\"}", "{\"action\":\"start_issue\",\"issue\":5}", "{\"action\":\"clarify\",\"text\":\"x\"}",
+    ] {
+        assert read_decision(text).is_none()
+    }
+    assert read_decision("```json\n{\"action\":\"update\",\"task\":2}\n```") is .Some(.Update { task: 2 })
+    assert read_decision(" {\"action\":\"stop_agents\"} ") is .Some(.StopAgents)
+    let long = std.json.encode("x".repeat(9000))
+    assert read_decision("{\"action\":\"reply\",\"text\":$long}").is_none()
+}
+
+test "new work starts one agent with the exact words, a title and the chosen context" {
+    let now = 1000.0
+    let app = managed_app(now)?
+    let first = say(mut app, "The bell is made of bronze", "{\"action\":\"reply\",\"text\":\"Good to know\\u0007\"}", now)?
+    assert told(app)? == "Good to know"
+    let work = say(mut app, "Fix  the\nbell", "{\"action\":\"new\",\"role\":\"manager\",\"title\":\"Bell repair\",\"context\":[${first.seq},99]}", now)?
+    let task = work.task_id ?? ""
+    let cards = bus_station.store.dispatcher_task_cards(app.station, DISPATCHER)?
+    assert cards.len() == 1 && cards[0].id == task && cards[0].title == "Bell repair" && cards[0].status == "assigned"
+    assert told(app)? == "Assigned to ${cards[0].owner}."
+    assert agent_mail(app, cards[0].owner)? == ["Fix  the\nbell"]
+    for row in bus_station.store.responsibility_directory(app.station, now) {
+        if row.id == cards[0].owner { assert row.responsibility == .Some("Bell repair") }
+    }
+    let owner = cards[0].owner.clone()
+    let handed = app.handoffs.lookup(task) ?? ""
+    assert handed.contains("made of bronze") && !handed.contains("Fix")
+    let config = bus_station.managed_provider.Config { provider: .Claude, executable: "x", root: "/", model: "haiku", port: 1,
+        agent: owner.clone(), instructions: "", role: "manager" }
+    let .Some(delivery) = bus_station.store.managed_next_private(app.station, owner)? else {
+        assert false
+        return
+    }
+    assert agent_prompt(app, config, delivery, now)?.contains("made of bronze")
+}
+
+test "updates, status requests and their answers go through the task's owner" {
+    let now = 1000.0
+    let app = managed_app(now)?
+    let _ = say(mut app, "Fix the bell", "{\"action\":\"new\",\"role\":\"orchestrator\"}", now)?
+    let owner = bus_station.store.dispatcher_task_cards(app.station, DISPATCHER)?[0].owner.clone()
+    let _ = say(mut app, "Use bronze", "{\"action\":\"update\",\"task\":1}", now)?
+    let mail = agent_mail(app, owner)?
+    assert mail.len() == 2 && mail[1].contains("Use bronze")
+    for number in ["0", "2"] {
+        let _ = say(mut app, "And this", "{\"action\":\"update\",\"task\":$number}", now)?
+        assert told(app)? == "I couldn't verify which task you meant. Nothing was sent."
+    }
+    let asked = say(mut app, "Any movement?", "{\"action\":\"status\",\"task\":1}", now)?
+    assert told(app)? == "Asked $owner for an update."
+    let request = bus_station.store.search(app.station, DISPATCHER,
+        bus_station.store.Search { sender: .Some(DISPATCHER), peer: .Some(owner.clone()), limit: 1 })?.messages[0].clone()
+    assert request.request_id == "task-status-${asked.seq}"
+    let task = request.task_id
+    let wrong = send(mut app, owner, "s0", "STATUS | no reference", task)?
+    assert route_delivery(mut app, wrong, now)? && told(app)? == "Asked $owner for an update."
+    let reply = send(mut app, owner, "s1", "STATUS | ref=${request.seq} | Halfway | nearly", task)?
+    assert route_delivery(mut app, reply, now)?
+    assert told(app)?.contains("Halfway | nearly") && !told(app)?.contains("ref=")
+}
+
+test "a notice for everyone keeps the operator's own words" {
+    let now = 1000.0
+    let app = managed_app(now)?
+    let _ = say(mut app, "The station closes at 5", "{\"action\":\"broadcast\"}", now)?
+    assert told(app)? == "Posted to Global Chat. Managed agents will receive it when available."
+    let page = app.operator_snapshot(now, 10)?.public.global_messages
+    assert page.len() == 1 && page[0].body == "The station closes at 5"
+}
+
+test "nothing starts when the model cannot decide, or is asked to stop agents" {
+    let now = 1000.0
+    let app = managed_app(now)?
+    for (answer, start) in [
+        ("nonsense", "I couldn't route that message"), ("{\"action\":\"title\",\"text\":\"x\"}", "I couldn't route that message"),
+        ("{\"action\":\"stop_agents\"}", "I didn't stop any agents"), ("{\"action\":\"list_issues\"}", "I couldn't route that message"),
+        ("{\"action\":\"archive_agents\",\"agents\":[]}", "No agents archived."),
+        ("{\"action\":\"archive_agents\",\"agents\":[\"Nobody\"]}", "I couldn't verify the agents to archive."),
+        ("{\"action\":\"answer\"}", "I didn’t send that answer"), ("{\"action\":\"clarify\",\"question\":\" \"}", "What would you like me to work on?"),
+        ("{\"action\":\"clarify\",\"question\":\"Which bell?\"}", "Which bell?"),
+    ] {
+        let _ = say(mut app, "message", answer, now)?
+        assert told(app)?.starts_with(start)
+    }
+    assert app.operator_snapshot(now, 10)?.tasks.is_empty()
+}
+
+test "a peer's answer returns to the agent that asked" {
+    let now = 1000.0
+    let app = managed_app(now)?
+    for id in ["Alpha", "Beta"] { bus_station.store.register(mut app.station, id, "orchestrator", now)? }
+    let asked = send(mut app, "Alpha", "q", "QUESTION | Which API?")?
+    let _ = bus_station.store.forward_private(mut app.station, DISPATCHER, asked.seq, "Beta", .None, now)?
+    let answer = send(mut app, "Beta", "a", "ANSWER | ref=${asked.seq} | Use v2")?
+    assert route_delivery(mut app, answer, now)?
+    let mail = agent_mail(app, "Alpha")?
+    assert mail.len() == 1 && mail[0].ends_with("Use v2")
+}
+
+test "an agent's report may refine the title of its task" {
+    provide { std.sys.Host } {
+        let now = wall_seconds()
+        let app = managed_app(now)?
+        let work = say(mut app, "Look at the thing in the hall", "{\"action\":\"new\",\"role\":\"orchestrator\"}", now)?
+        let owner = bus_station.store.dispatcher_task_cards(app.station, DISPATCHER)?[0].owner.clone()
+        let .Some(delivery) = bus_station.store.managed_next_private(app.station, owner)? else {
+            assert false
+            return
+        }
+        let config = bus_station.managed_provider.Config { provider: .Claude, executable: "x", root: "/", model: "haiku", port: 1,
+            agent: owner.clone(), instructions: "", role: "orchestrator" }
+        request_title(mut app, config, delivery, "Repaired the clapper of the hall bell")
+        assert app.titles.is_empty()
+        app.refine_titles()
+        let other = config.clone()
+        other.provider = .Codex
+        request_title(mut app, other, delivery, "Repaired the clapper of the hall bell")
+        assert app.titles.is_empty()
+        request_title(mut app, config, delivery, "Repaired the clapper of the hall bell")
+        assert app.titles.len() == 1 && app.titles[0].agent == owner && work.task_id == delivery.task_id
+    }
+}
+
+test "Dispatcher archives the named idle agent without requiring a finished label" {
+    let now = 1000.0
+    let app = managed_app(now)?
+    let named = bus_station.store.allocate_child(mut app.station, DISPATCHER, "orchestrator", "first", "first", now)?
+    bus_station.store.record_managed_launch(mut app.station, DISPATCHER, named, "first")?
+    bus_station.store.set_managed_status(mut app.station, named, "idle")?
+    let other = bus_station.store.allocate_child(mut app.station, DISPATCHER, "orchestrator", "second", "second", now)?
+    bus_station.store.record_managed_launch(mut app.station, DISPATCHER, other, "second")?
+    bus_station.store.set_managed_status(mut app.station, other, "done")?
+    let msg = app.operator_submit("Заархівуй `$named`, залиш $other.", now)?
+    let dialogue = open_dialogue(app, msg)?
+    assert dialogue.prompt.contains("Registered managed names mentioned in the latest message")
+    let decision = read_decision("{\"action\":\"archive_agents\",\"agents\":[\"$named\"]}")
+    apply_decision(mut app, msg, dialogue, decision, Set.new(), Set.new(), now)?
+    assert told(app)? == "Archived from Agents: $named. History kept."
+    let visible = app.operator_snapshot(now, 10)?.public.agents
+    assert !visible.any({ row => row.id == named }) && visible.any({ row => row.id == other })
+}
+
+test "the operator archives everyone who finished in their own words" {
+    let now = 1000.0
+    let app = managed_app(now)?
+    let ids: Vec<str> = []
+    for (task, status) in [("first", "done"), ("second", "idle")] {
+        let id = bus_station.store.allocate_child(mut app.station, DISPATCHER, "orchestrator", task, task, now)?
+        bus_station.store.record_managed_launch(mut app.station, DISPATCHER, id, task)?
+        bus_station.store.set_managed_status(mut app.station, id, status)?
+        ids.push(id)
+    }
+    // A named agent that the model left out must not become the whole group.
+    let _ = say(mut app, "заархівуй ${ids[1]}", "{\"action\":\"archive_agents\",\"agents\":[]}", now)?
+    assert told(app)?.starts_with("Use ‘Archive finished agents’")
+    let _ = say(mut app, "заархівуй тоді всіх хто закінчив", "{\"action\":\"archive_agents\",\"agents\":[]}", now)?
+    assert told(app)? == "Archived from Agents: ${ids[0]}. History kept.\n${ids[1]} kept: is not marked finished."
+}
+
+test "the operator archives every agent in any state in their own words" {
+    let now = 1000.0
+    let app = managed_app(now)?
+    let ids: Vec<str> = []
+    for (task, status) in [("first", "done"), ("second", "blocked")] {
+        let id = bus_station.store.allocate_child(mut app.station, DISPATCHER, "orchestrator", task, task, now)?
+        bus_station.store.record_managed_launch(mut app.station, DISPATCHER, id, task)?
+        bus_station.store.set_managed_status(mut app.station, id, status)?
+        ids.push(id)
+    }
+    // An agent that the message names, perhaps to keep it, stops the group request.
+    let _ = say(mut app, "заархівуй всіх крім ${ids[1]}", "{\"action\":\"archive_agents\",\"agents\":[],\"all\":true}", now)?
+    assert told(app)?.starts_with("Use ‘Archive finished agents’")
+    let _ = say(mut app, "ні, заархівуй кожного", "{\"action\":\"archive_agents\",\"agents\":[],\"all\":true}", now)?
+    let note = told(app)?
+    assert note.starts_with("Archived from Agents: ") && note.contains(ids[0]) && !note.contains("kept:")
+    assert note.ends_with("\n${ids[1]} was not stopped: is blocked, not finished.")
+    assert !app.operator_snapshot(now, 10)?.public.agents.any({ row => ids.contains(row.id) })
+}

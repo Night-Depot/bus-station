@@ -1,0 +1,31 @@
+namespace bus_station.dashboard
+
+test "review headings and emphasis lose their markup" {
+    let rows = review_rows("# Bell\n**Decision requested:** which `**x**`?\n### Notes\n#tag and 2**3**4 and **open", 60)
+    assert flat(rows) == "  Bell\n  Decision requested: which `**x**`?\n\n  Notes\n  #tag and 2**3**4 and **open"
+    assert coloured(rows, .Cyan) == "Bell|"
+    assert coloured(rows, .Strong) == "Decision requested:|Notes|"
+    assert coloured(rows, .Code) == "`**x**`|"
+}
+
+test "a review diff has a tone for every kind of line" {
+    let rows = review_rows("Text\n```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- old comment\n+new\n  same\n```\nend", 60)
+    assert flat(rows) == "  Text\n\n    diff\n    --- a/x\n    +++ b/x\n    @@ -1 +1 @@\n    --- old comment\n    +new\n      same\n\n  end"
+    assert coloured(rows, .Grey) == "diff|--- a/x|+++ b/x|"
+    assert coloured(rows, .Cyan) == "@@ -1 +1 @@|"
+    assert coloured(rows, .Red) == "--- old comment|"
+    assert coloured(rows, .Green) == "+new|"
+}
+
+test "a review wraps at words, and an unfinished block stays code" {
+    assert flat(review_rows("- one two three", 12)) == "  - one two\n    three"
+    let rows = review_rows("```sh rm -r x\nx   \x1b[31my", 60)
+    assert flat(rows) == "    sh rm -r x\n    x   \\u{1b}[31my"
+    assert coloured(rows, .Code) == "x   \\u{1b}[31my|"
+}
+
+test "a review fits any width" {
+    for width in 1..9 {
+        for row in review_rows("# Long title\n**bold** word\n```diff\n+added line\n```\n- item text", width) { assert width_of(row.text) <= width }
+    }
+}

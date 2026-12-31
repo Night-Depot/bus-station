@@ -1,0 +1,83 @@
+namespace bus_station.dashboard
+
+priv fn flat(rows: Vec<Row>) -> str {
+    let lines: Vec<str> = []
+    for row in rows { lines.push(row.text.clone()) }
+    std.text.join(lines, "\n")
+}
+
+priv fn coloured(rows: Vec<Row>, tone: Tone) -> str {
+    let out = ""
+    for row in rows {
+        let start: u64 = 0
+        for span in row.spans {
+            if span.tone == .Some(tone) { out.push("${row.text[start..span.end]}|") }
+            start = span.end
+        }
+    }
+    out
+}
+
+test "protocol labels are removed and human text stays" {
+    assert dispatcher_content("RESULT | task=T1 | Done") == ("Done", false)
+    assert dispatcher_content("ANSWER | ref=12 | Yes") == ("Yes", false)
+    assert dispatcher_content("FORWARD | from=Express | ref=4\nBLOCKED | no key") == ("Blocked: no key", true)
+    assert dispatcher_content("Ask first.\nANSWER | ref=<seq> | <answer>") == ("Ask first.", false)
+    assert dispatcher_content("Keep ANSWER and ref= in prose").0 == "Keep ANSWER and ref= in prose"
+    assert dispatcher_content("```\nref=12\n```").0 == "```\nref=12\n```"
+}
+
+test "numbered choices in a question get their own lines" {
+    assert question_items("Pick: (1) red (2) blue") == ["Pick:", "(1) red", "(2) blue"]
+    assert question_items("Version 2 (1) only") == ["Version 2 (1) only"]
+    assert human_question("QUESTION | task=T1 | ref=3 | Which?") == "Which?"
+}
+
+test "prose wraps at words and list items hang" {
+    assert flat(body_rows("- one two three", 12, false)) == "  - one two\n    three"
+    assert flat(body_rows("abcdefghij", 6, false)) == "  abcd\n  efgh\n  ij"
+}
+
+test "only paired backticks are code, and fences keep their spacing" {
+    let rows = body_rows("Run `a b` or \\`no\\` or ``c`d`` or `open\n```sh\nx   y\n```\nend", 60, false)
+    assert coloured(rows, .Code) == "`a b`|``c`d``|x   y|"
+    assert flat(rows).ends_with("\n\n    x   y\n\n  end")
+    assert flat(body_rows("```\nnever closed", 40, false)) == "  ```\n  never closed"
+}
+
+test "error details hide credentials, addresses and paths" {
+    let shown = error_details("Authorization: Bearer abc123 failed at https://x.test /Users/me/a sk-secret seq=4 retry")
+    assert shown == "[credential hidden] [credential hidden] [credential hidden] failed at [address/path hidden] [address/path hidden] [credential hidden] [metadata hidden] retry"
+    assert error_details("") == "No additional information was provided."
+}
+
+test "a stopped agent is folded behind a plain sentence" {
+    let data = Data.empty()
+    data.chat.push(Message { seq: 9, sender: "DispatchDesk", recipient: "You", created: 0.0, acknowledged: true, task: "",
+        request: "forward-4-596f75", failure: false, body: "FORWARD | from=Express | ref=4\nBLOCKED | Express | token=abc broke" })
+    let expanded: Set<u64> = Set.new()
+    let folded = flat(chat_rows(data, 80, expanded))
+    assert folded.starts_with("Dispatcher · Express\n")
+    assert folded.contains("Express stopped before finishing.") && folded.contains("▸ Technical details") && !folded.contains("broke")
+    let _ = expanded.insert(9)
+    let opened = flat(chat_rows(data, 80, expanded))
+    assert opened.contains("[credential hidden] broke") && !opened.contains("abc")
+}
+
+test "chat headings show the task owner for an update and its notice" {
+    let s = bus_station.store.Station.new()
+    bus_station.store.start_operator_chat(mut s, 100.0)?
+    let root = bus_station.store.operator_submit(mut s, "Fix the bell", 100.0)?
+    let task = root.task_id ?? ""
+    bus_station.store.register(mut s, "Alpha", "orchestrator", 100.0)?
+    let _ = bus_station.store.assign_root(mut s, "DispatchDesk", task, "Alpha", .None, 100.0)?
+    let update = bus_station.store.operator_submit(mut s, "One more thing", 101.0)?
+    bus_station.store.dispatch_operator_followup(mut s, "DispatchDesk", update.seq, task, 101.0)?
+    let _ = bus_station.store.operator_submit(mut s, "Still unassigned", 102.0)?
+
+    let data = Data.read(std.json.Value.parse(std.json.encode(bus_station.store.operator_snapshot(s, 103.0, 100)?))?)
+    let shown = flat(chat_rows(data, 100, Set.new()))
+    assert shown.contains("You · Alpha · Fix the bell\n  One more thing")
+    assert shown.contains("Dispatcher · Alpha · Fix the bell\n  Update queued")
+    assert shown.contains("You\n  Still unassigned")
+}

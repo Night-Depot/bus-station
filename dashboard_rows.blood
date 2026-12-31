@@ -1,0 +1,201 @@
+/// Terminal rows of the dashboard: clean text, named tones and what a row opens.
+/// No view writes an escape sequence; only `paint` turns tones into colours.
+namespace bus_station.dashboard
+
+@derive(Eq, std.Json)
+pub enum View {
+    Overview,
+    Owner,
+    Agents,
+    Locks,
+    Global,
+    PrivateList,
+    Private { first: str, second: str },
+    Tasks,
+    Questions,
+    Reviews,
+    // The screen itself draws the views below. They hold the exact item that the
+    // operator decides about.
+    Question { seq: u64 },
+    Review { id: str, revision: str },
+    /// What to change in a review, typed below it.
+    Feedback { id: str, revision: str },
+    Settings,
+    Models { role: str, provider: str },
+    /// How many agents stay active, or in the archive.
+    Limits { archived: bool },
+    /// What the station gave to one agent.
+    Prompt { agent: str },
+}
+
+/// Whether the screen itself draws this view.
+pub fn View.host_only(view: View) -> bool {
+    view is .Question { .. } || view is .Review { .. } || view is .Feedback { .. } || view is .Settings || view is .Models { .. } ||
+        view is .Limits { .. } || view is .Prompt { .. }
+}
+
+@derive(Eq)
+pub enum Target {
+    Open { view: View },
+    Back,
+    /// Unfold or fold one message.
+    Message { seq: u64 },
+    /// Attach the next message to a task, or to none.
+    Task { id: Option<str> },
+    /// Open a question. As a row of the chat body it is only a place: the host
+    /// draws the question there from its own data.
+    Question { seq: u64 },
+    // Only the screen itself makes the ones below.
+    Choice { seq: u64, choice: str },
+    Reply { seq: u64 },
+    Decision { id: u64, allow: bool },
+    Fold { id: u64 },
+    /// Show the card of this request, or the oldest one.
+    Approvals { id: Option<u64> },
+    /// Approve exactly this revision.
+    Approve { id: str, revision: str },
+    /// Hide the agents whose work is finished.
+    Archive,
+    Model { role: str, provider: str, id: str },
+    Limit { archived: bool, value: u64 },
+}
+
+@derive(Copy, Eq)
+pub struct Span {
+    pub end: u64,
+    pub tone: Option<Tone>,
+}
+
+@derive(Eq)
+pub struct Row {
+    pub text: str,
+    /// Tones of `text` in order; empty, or ending exactly at its end.
+    pub spans: Vec<Span> = [],
+    pub target: Option<Target> = .None,
+    /// Bytes of indentation that are not part of the message.
+    pub margin: u64 = 0,
+    /// Set when the row goes on with the line above: what the break left out.
+    pub joint: Option<str> = .None,
+}
+
+pub fn width_of(text: str) -> u64 {
+    let cells: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        cells += std.text.grapheme_width(text[at..next])
+        at = next
+    }
+    cells
+}
+
+/// Untrusted text on one line, with controls shown as escapes.
+pub fn visible(text: str, characters: u64) -> str {
+    let end: u64 = 0
+    let count: u64 = 0
+    while end < text.len() && count < characters {
+        end = end + std.text.scalar_len(text.byte(end))
+        count += 1
+    }
+    let shown = bus_station.operator_ui.terminal_text(text[0..end], end)
+    if end < text.len() { shown.push("…") }
+    shown
+}
+
+pub fn full(text: str) -> str { visible(text, text.len()) }
+
+pub fn clip(text: str, width: u64) -> str {
+    if width_of(text) <= width { return text.clone() }
+    if width == 0 { return "" }
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        used += std.text.grapheme_width(text[at..next])
+        if used > width - 1 { break }
+        at = next
+    }
+    "${text[0..at]}…"
+}
+
+priv fn toned(text: str, tone: Option<Tone>) -> Vec<Span> {
+    if text.is_empty() || tone.is_none() { [] } else { [Span { end: text.len(), tone }] }
+}
+
+pub fn single(text: str, width: u64, target: Option<Target>, tone: Option<Tone>) -> Row {
+    let shown = clip(text, width)
+    let spans = toned(shown, tone)
+    Row { text: move shown, spans: move spans, target: target.clone() }
+}
+
+/// Break at exactly `width` cells, so that no character is left out. One that
+/// is wider than the whole row becomes a question mark.
+pub fn wrap(text: str, width: u64, target: Option<Target>, tone: Option<Tone>) -> Vec<Row> {
+    let limit = std.num.max<u64>(width, 1)
+    let rows: Vec<Row> = []
+    let current = ""
+    let used: u64 = 0
+    let at: u64 = 0
+    let joint: Option<str> = .None
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        let cells = std.text.grapheme_width(text[at..next])
+        if used > 0 && used + cells > limit {
+            rows.push(Row { text: current.clone(), spans: toned(current, tone), target: target.clone(), joint: joint.clone() })
+            joint = .Some("")
+            current = ""
+            used = 0
+        }
+        if cells > limit {
+            current.push("?")
+            used += 1
+        } else {
+            current.push(text[at..next])
+            used += cells
+        }
+        at = next
+    }
+    rows.push(Row { text: current.clone(), spans: toned(current, tone), target: target.clone(), joint: joint.clone() })
+    rows
+}
+
+pub struct Part {
+    pub text: str,
+    pub tone: Option<Tone>,
+}
+
+pub fn part(text: str, tone: Option<Tone>) -> Part { Part { text: text.clone(), tone } }
+
+pub fn styled(parts: Vec<Part>, width: u64, target: Option<Target>) -> Row {
+    let whole = ""
+    for piece in parts { whole.push(piece.text) }
+    let text = clip(whole, width)
+    let cut = text != whole
+    let kept = if cut && !text.is_empty() { text.len() - "…".len() } else { text.len() }
+    let spans: Vec<Span> = []
+    let at: u64 = 0
+    for piece in parts {
+        let end = std.num.min(at + piece.text.len(), kept)
+        if end > at { spans.push(Span { end, tone: piece.tone }) }
+        at = end
+    }
+    if kept < text.len() { spans.push(Span { end: text.len(), tone: .Some(.Grey) }) }
+    Row { text: move text, spans: move spans, target: target.clone() }
+}
+
+/// One row as terminal output, without moving the cursor to another row.
+pub fn paint(row: Row, color: bool, focused: bool) -> str {
+    let mark = if focused { "\x1b[7m" } else { "" }
+    if !color { return if focused { "$mark${row.text}\x1b[0m" } else { row.text.clone() } }
+    if row.spans.is_empty() { return "$BASE$mark${row.text}\x1b[0m" }
+    let out = ""
+    let start: u64 = 0
+    for span in row.spans {
+        out.push("$BASE$mark")
+        if span.tone is .Some(tone) { out.push(tone_code(tone)) }
+        out.push(row.text[start..span.end])
+        start = span.end
+    }
+    out.push("\x1b[0m")
+    out
+}

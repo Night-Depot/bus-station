@@ -1,0 +1,444 @@
+// Local title extraction, safety checks and ticket labels.
+namespace bus_station.store
+
+priv const TITLE_WIDTH: u64 = 55
+priv const TITLE_SPACE: u64 = 36
+
+priv fn trim_start_by(text: str, cut: std.text.Char -> bool) -> str {
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if !cut(next.c) {
+            break
+        }
+        at += next.len
+    }
+    text[at..text.len()].clone()
+}
+
+priv fn trim_end_by(text: str, cut: std.text.Char -> bool) -> str {
+    let at: u64 = 0
+    let end: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        at += next.len
+        if !cut(next.c) {
+            end = at
+        }
+    }
+    text[0..end].clone()
+}
+
+priv fn in_set(ch: std.text.Char, set: str) -> bool {
+    for member in set.chars() {
+        if member == ch {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_space(text: str) -> str {
+    trim_end_by(trim_start_by(text, { ch => std.text.is_whitespace(ch) }), { ch => std.text.is_whitespace(ch) })
+}
+
+/// Split at every character in the set, or at Unicode whitespace without one.
+priv fn split_at(text: str, separator: std.text.Char -> bool) -> Vec<str> {
+    let parts: Vec<str> = []
+    let part = ""
+    for ch in text.chars() {
+        if separator(ch) {
+            if !part.is_empty() {
+                parts.push(part.clone())
+                part = ""
+            }
+        } else {
+            part.push_char(ch)
+        }
+    }
+    if !part.is_empty() {
+        parts.push(move part)
+    }
+    parts
+}
+
+priv fn words(text: str) -> Vec<str> {
+    split_at(text, { ch => std.text.is_whitespace(ch) })
+}
+
+priv fn halves(text: str, separator: str) -> Option<std.text.Pair> {
+    (try std.text.split_once(text, separator)).ok()
+}
+
+/// The text before the first of these characters.
+priv fn until(text: str, stop: str) -> str {
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if in_set(next.c, stop) {
+            break
+        }
+        at += next.len
+    }
+    text[0..at].clone()
+}
+
+priv fn is_number(value: str) -> bool {
+    if value.is_empty() || value.len() > 10 {
+        return false
+    }
+    for i in 0..value.len() {
+        if !std.text.is_ascii_digit(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ticket(token: str) -> bool {
+    let .Some(key) = halves(token, "-") else { return false }
+    let project = key.before
+    if project.len() < 2 || project.len() > 16 || !std.text.is_ascii_upper(project.byte(0)) || !is_number(key.after) {
+        return false
+    }
+    for i in 0..project.len() {
+        if !std.text.is_ascii_upper(project.byte(i)) && !std.text.is_ascii_digit(project.byte(i)) {
+            return false
+        }
+    }
+    let other: Vec<str> = ["CVE", "CWE", "GHSA", "HTTP", "ISO", "PR", "RFC", "SHA", "TLS", "UTF"]
+    !other.contains(project)
+}
+
+/// The first paragraph the person wrote, without pasted blocks.
+priv fn first_paragraph(body: str) -> str {
+    let clean = ""
+    let rest = body.clone()
+    while halves(rest, "<pasted_content") is .Some(block) {
+        clean.push(block.before)
+        clean.push(" ")
+        rest = ""
+        if halves(block.after, "</pasted_content") is .Some(tail) && halves(tail.after, ">") is .Some(end) {
+            rest = end.after.clone()
+        }
+    }
+    clean.push(rest)
+    let kept: Vec<str> = []
+    for raw in clean.split("\n") {
+        let line = trim_space(raw)
+        if line.is_empty() && kept.is_empty() {
+            continue
+        }
+        if line.is_empty() || line.starts_with("```") || line.starts_with("<task-notification>") {
+            break
+        }
+        kept.push(move line)
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn unquote(word: str) -> str {
+    word.trim_matches("\"'`()[]{}<>,;!?")
+}
+
+priv fn find_url(word: str) -> Option<str> {
+    let start = (try word.find("https://")).ok() ?? ((try word.find("http://")).ok() ?? word.len())
+    if start == word.len() {
+        return .None
+    }
+    .Some(trim_end_by(word[start..word.len()], { ch => in_set(ch, ")]>.,;") }))
+}
+
+priv fn pull_number(url: str) -> Option<str> {
+    let .Some(address) = halves(url, "://") else { return .None }
+    let .Some(place) = halves(until(address.after, "?#"), "/") else { return .None }
+    let number = ""
+    if std.text.eq_ignore_ascii_case(place.before, "github.com") {
+        let parts = place.after.split("/")
+        if parts.len() > 3 && parts[2] == "pull" {
+            number = parts[3].clone()
+        }
+    } else if std.text.eq_ignore_ascii_case(place.before, "gitlab.com") {
+        if halves(place.after, "/-/merge_requests/") is .Some(request) {
+            number = until(request.after, "/")
+        }
+    }
+    if is_number(number) { .Some(move number) } else { .None }
+}
+
+priv fn is_local_path(word: str) -> bool {
+    word.contains("\\") || (word.contains("/") && word != "and/or" && word != "I/O")
+}
+
+priv fn is_wire_id(raw: str) -> bool {
+    let word = trim_end_by(raw, { ch => in_set(ch, ".:") })
+    for prefix in ["task_id=", "task=", "request_id=", "review_id=", "assignment="] {
+        if word.starts_with(prefix) {
+            return true
+        }
+    }
+    if (try std.Uuid.parse(word)).is_ok() {
+        return true
+    }
+    if word.len() != 32 {
+        return false
+    }
+    for i in 0..word.len() {
+        if !std.text.is_ascii_hexdigit(word.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn add_unique(mut list: Vec<str>, value: str) {
+    if !list.contains(value) {
+        list.push(value.clone())
+    }
+}
+
+/// The label of the single ticket, or else single pull request, named here.
+priv fn title_reference(paragraph: str) -> Option<str> {
+    let keys: Vec<str> = []
+    let pulls: Vec<str> = []
+    let after_pr = false
+    for word in words(paragraph) {
+        let clean = trim_end_by(unquote(word), { ch => in_set(ch, ".:") })
+        if find_url(word) is .Some(url) {
+            if pull_number(url) is .Some(number) {
+                add_unique(mut pulls, number)
+            } else if halves(url, "/browse/") is .Some(page) {
+                let key = until(page.after, "?#/")
+                if is_ticket(key) {
+                    add_unique(mut keys, key)
+                }
+            }
+        } else if !is_local_path(clean) && !is_wire_id(clean) {
+            for token in split_at(clean, { ch => ch != '-' && (ch > 127 || !std.text.is_ascii_alnum(ch.to_u8())) }) {
+                if is_ticket(token) {
+                    add_unique(mut keys, token)
+                }
+            }
+            let mark = if after_pr && clean.starts_with("#") { "#" } else { "PR#" }
+            let number = std.text.strip_prefix(clean, mark) ?? ""
+            if is_number(number) {
+                add_unique(mut pulls, number)
+            }
+        }
+        after_pr = clean == "PR" || clean == "pr"
+    }
+    if keys.len() == 1 {
+        return .Some(keys[0].clone())
+    }
+    if keys.is_empty() && pulls.len() == 1 {
+        return .Some("PR #${pulls[0]}")
+    }
+    .None
+}
+
+priv fn without_intro(text: str) -> str {
+    for prefix in ["New task:", "Task:", "Нова задача:", "Нова таска:", "Задача:"] {
+        let end = prefix.len()
+        if text.len() >= end && text.is_char_boundary(end) &&
+            std.text.lower(text[0..end]) == std.text.lower(prefix) {
+            return trim_start_by(text[end..text.len()], { ch => std.text.is_whitespace(ch) })
+        }
+    }
+    text.clone()
+}
+
+priv fn sanitize_title(line: str) -> str {
+    let kept: Vec<str> = []
+    for word in words(without_intro(trim_space(line))) {
+        if find_url(word) is .Some(url) {
+            // Keep a human-authored Markdown link label, never the link itself.
+            let label = until_text(word, url).trim_matches("[]()<:")
+            if !label.is_empty() {
+                kept.push(move label)
+            }
+            continue
+        }
+        let bare = unquote(word)
+        if !is_local_path(bare) && !is_wire_id(bare) {
+            kept.push(word.clone())
+        }
+    }
+    let safe = ""
+    for ch in std.text.join(kept, " ").chars() {
+        if !std.text.is_term_hazard(ch) {
+            safe.push_char(ch)
+        }
+    }
+    safe
+}
+
+priv fn until_text(text: str, stop: str) -> str {
+    if halves(text, stop) is .Some(pair) { pair.before.clone() } else { text.clone() }
+}
+
+priv fn without_leading_reference(text: str, label: str) -> str {
+    let bare = trim_start_by(text, { ch => in_set(ch, "[(") })
+    let .Some(rest) = (try std.text.strip_prefix(bare, label)).ok() else { return text.clone() }
+    if !rest.is_empty() && (rest.byte(0) == '-' || std.text.is_ascii_alnum(rest.byte(0))) {
+        return text.clone()
+    }
+    trim_start_by(rest, { ch => std.text.is_whitespace(ch) || in_set(ch, ":;·–—-])") })
+}
+
+priv fn first_sentence(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        let after = at + next.len
+        if in_set(next.c, ".?!") && !trim_space(text[0..at]).is_empty() &&
+            (after == text.len() || std.text.is_whitespace(std.text.decode_char(text, after).c)) {
+            return text[0..at].clone()
+        }
+        at = after
+    }
+    text.clone()
+}
+
+priv fn title_description(paragraph: str, label: Option<str>) -> str {
+    for line in paragraph.split("\n") {
+        let clean = sanitize_title(line)
+        if label is .Some(known) {
+            clean = without_leading_reference(clean, known)
+        }
+        let edge = ":;·–—-[]"
+        let first = trim_end_by(
+            trim_start_by(first_sentence(clean), { ch => std.text.is_whitespace(ch) || in_set(ch, edge) }),
+            { ch => std.text.is_whitespace(ch) || in_set(ch, edge) })
+        if !first.is_empty() {
+            return first
+        }
+    }
+    ""
+}
+
+priv fn title_width(text: str) -> u64 {
+    let width: u64 = 0
+    for ch in text.chars() {
+        width += std.text.char_width(ch)
+    }
+    width
+}
+
+priv fn bounded_title(text: str) -> str {
+    if title_width(text) <= TITLE_WIDTH {
+        return text.clone()
+    }
+    let size: u64 = 0
+    let at: u64 = 0
+    let space: u64 = 0
+    let space_width: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        let width = std.text.char_width(next.c)
+        if size + width >= TITLE_WIDTH {
+            break
+        }
+        if std.text.is_whitespace(next.c) {
+            space = at
+            space_width = size
+        }
+        size += width
+        at += next.len
+    }
+    let end = if space_width >= TITLE_SPACE { space } else { at }
+    "${trim_end_by(text[0..end], { ch => std.text.is_whitespace(ch) })}…"
+}
+
+/// Keep the original task description. Verified follow-ups may enrich a
+/// missing reference, never replace an existing one or invent a new title.
+priv fn task_title(body: str, attached_updates: Vec<str>) -> str {
+    let first = first_paragraph(body)
+    let label = title_reference(first)
+    if label.is_none() {
+        let found: Vec<str> = []
+        for update in attached_updates {
+            if title_reference(first_paragraph(update)) is .Some(other) {
+                add_unique(mut found, other)
+            }
+        }
+        if found.len() == 1 {
+            label = .Some(found[0].clone())
+        }
+    }
+    let text = title_description(first, label)
+    if label is .Some(known) {
+        return bounded_title(if text.is_empty() { known.clone() } else { "$known · $text" })
+    }
+    if text.is_empty() { "Task" } else { bounded_title(text) }
+}
+
+/// Small summaries can receive only the first human-sized, prose paragraph;
+/// omit links, paths, raw code pastes, markup, and sensitive-looking fields.
+priv fn title_excerpt(value: str) -> Option<str> {
+    let all = words(sanitize_title(first_paragraph(value)))
+    let text = std.text.join(all.slice(0, std.num.min(all.len(), 48)), " ")
+    let short = ""
+    let count: u64 = 0
+    for ch in text.chars() {
+        if count == 280 {
+            break
+        }
+        short.push_char(ch)
+        count += 1
+    }
+    if words(short).len() < 2 {
+        return .None
+    }
+    let folded = std.text.ascii_lower_str(short)
+    for hint in ["password", "secret", "credential", "token", "authorization", "bearer", "api_key", "private_key"] {
+        if folded.contains(hint) {
+            return .None
+        }
+    }
+    .Some(move short)
+}
+
+/// Model output never gets to supply an issue key, raw URL, or task ID.
+pub fn semantic_title(raw: str) -> Option<str> {
+    if raw.len() > 512 || has_control(raw) || title_reference(raw).is_some() {
+        return .None
+    }
+    let letters = false
+    for ch in raw.chars() {
+        if in_set(ch, "#`<>=\\") {
+            return .None
+        }
+        letters = letters || std.text.is_alphabetic(ch)
+    }
+    let value = trim_space(trim_space(raw).trim_matches("\"'“”.!?:…"))
+    let count = words(value).len()
+    if !letters || value.is_empty() || count > 6 || sanitize_title(value) != value ||
+        (count > 1 && title_excerpt(value).is_none()) {
+        return .None
+    }
+    .Some(bounded_title(value))
+}
+
+priv fn combine_semantic_title(title: str, fallback: str, references: Vec<TaskReference>) -> str {
+    let label = task_title_reference(fallback)
+    if references.len() == 1 {
+        let mark = if references[0].kind == "issue" { "#" } else { "PR #" }
+        label = .Some("$mark${references[0].number}")
+    }
+    bounded_title(if label is .Some(known) { "$known · $title" } else { title.clone() })
+}
+
+/// A normalized leading ticket, pull request, or tracker issue label.
+pub fn task_title_reference(title: str) -> Option<str> {
+    // An issue title is a bare "#5" or "#5 — Title". Don't turn
+    // hashtags, number-like prefixes, or internal mentions into references.
+    let prefix = until_text(title, " · ")
+    let issue = if title.contains(" — ") { until_text(title, " — ") } else { prefix.clone() }
+    if is_number(std.text.strip_prefix(issue, "#") ?? "") {
+        return .Some(move issue)
+    }
+    if is_ticket(prefix) || is_number(std.text.strip_prefix(prefix, "PR #") ?? "") {
+        return .Some(move prefix)
+    }
+    .None
+}

@@ -1,0 +1,75 @@
+/// The colours of the terminal UI. This is the only file with colour codes;
+/// `docs/colors.md` says what each tone is for.
+namespace bus_station.dashboard
+
+/// Text without a tone has the base colour of `BASE`.
+@derive(Copy, Eq)
+pub enum Tone {
+    /// Titles, links and the Dispatcher.
+    Cyan
+    /// The operator, active and finished work.
+    Green
+    /// Waits for the operator, idle agents and warnings.
+    Yellow
+    /// Blocked and failed.
+    Red
+    /// Reviews and task updates.
+    Magenta
+    /// Neutral headings and choices: the base colour.
+    Text
+    /// Secondary text.
+    Grey
+    /// Hints, dividers and agents that are gone.
+    Dark
+    /// The ticket number in front of a task title.
+    Key
+    Code
+    /// Emphasis in a review: the base colour in bold.
+    Strong
+    // One per task, so the same task looks the same everywhere.
+    Sand
+    Sage
+    Lavender
+    Slate
+    Rose
+    Oat
+}
+
+/// Resets every attribute to base text #d8dce2. The background is always the terminal's own.
+pub const BASE: str = "\x1b[0;38;2;216;220;226m"
+
+/// The escape sequence that turns a tone on.
+pub fn tone_code(tone: Tone) -> str {
+    let rgb = match tone {
+        .Strong => return "\x1b[1m",
+        .Cyan => "157;229;233",
+        .Green => "162;228;174",
+        .Yellow => "248;215;141",
+        .Red => "255;127;134",
+        .Magenta => "221;169;244",
+        .Text => "216;220;226",
+        .Grey => "201;210;223",
+        .Dark => "108;118;132",
+        .Key => "155;175;255",
+        .Code => "248;215;141",
+        .Sand => "226;203;178",
+        .Sage => "185;214;198",
+        .Lavender => "211;193;226",
+        .Slate => "189;207;228",
+        .Rose => "224;193;204",
+        .Oat => "220;218;176",
+    }
+    "\x1b[38;2;${rgb}m"
+}
+
+pub fn task_tone(id: str) -> Tone {
+    let hash: u64 = 0x811c9dc5
+    for i in 0..id.len() { hash = ((hash ^ id.byte(i).to_u64()) * 0x01000193) & 0xffffffff }
+    let palette: [Tone; 6] = [.Sand, .Sage, .Lavender, .Slate, .Rose, .Oat]
+    palette[hash % 6]
+}
+
+/// Colours are wanted unless the environment refuses them.
+pub fn color_enabled() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_bytes("NO_COLOR").is_none() && (std.sys.Env.var("TERM") ?? "") != "dumb"
+}

@@ -1,0 +1,69 @@
+/// DONE of a managed agent waits until the host has looked for changes that it
+/// left uncommitted in the files it reserved.
+namespace bus_station.protocol
+
+priv struct CompletionJob {
+    connection: http.ConnId,
+    token: str,
+    call: mcp.Tool.Call,
+}
+
+/// The files to check before this call may close the agent's root task.
+priv fn completion_files(app: StationApp, agent: str, call: mcp.Tool.Call) -> Vec<str> {
+    if call.name != "send_private" { return [] }
+    let args = call.decode<PrivateArgs>() catch { std.json.Bad { .. } => return [] }
+    bus_station.store.files_before_completion(app.station, agent, args.peer, args.task_id, args.body)
+}
+
+/// Whether the call now waits for `run_completions`.
+priv fn queue_completion(mut app: StationApp, agent: str, token: str, connection: http.ConnId, call: mcp.Tool.Call) -> bool {
+    if completion_files(app, agent, call).is_empty() { return false }
+    app.completions.push(CompletionJob { connection, token: token.clone(), call: call.clone() })
+    true
+}
+
+/// The files that Git reports as changed. Each folder is asked by itself, since
+/// it can be in another worktree. Without Git or a repository there are none.
+priv fn uncommitted_files(root: str, files: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let folders: Map<str, Vec<str>> = Map.new()
+    for file in files {
+        let parts = file.split("/")
+        let name = parts[parts.len() - 1].clone()
+        let folder = if parts.len() == 1 { "." } else { file[0..file.len() - name.len() - 1].clone() }
+        let names = folders.lookup(folder) ?? []
+        names.push(move name)
+        folders.insert(move folder, move names)
+    }
+    let changed: Vec<str> = []
+    for (folder, names) in folders.entries() {
+        let cmd = std.sys.command("git")
+        cmd.args = ["--no-optional-locks", "--literal-pathspecs", "-C", "$root/$folder", "status", "--porcelain", "--untracked-files=all", "--"]
+        for name in names { cmd.args.push(name.clone()) }
+        cmd.timeout_ns = 2_000_000_000
+        let output = std.sys.run_bytes(cmd, 64 * 1024) catch { std.sys.IoError { .. } => continue }
+        if !(output.status is .Code { code: 0 }) { continue }
+        for line in std.text.from_utf8_lossy(output.stdout).split("\n") {
+            if line.len() > 3 { changed.push(line[3..line.len()].clone()) }
+        }
+    }
+    changed.sort()
+    changed
+}
+
+/// Answer the waiting completions. The host calls this after each turn.
+priv fn run_completions(mut app: StationApp, root: str, now: f64) needs { std.sys.Process } {
+    for job in std.mem.take(mut app.completions) {
+        if app.sessions.remove(job.token) is .Some(session) {
+            let changed = uncommitted_files(root, completion_files(app, session.agent, job.call))
+            let result = if changed.is_empty() {
+                call_result(mut app.station, session.agent, job.call, now)
+            } else {
+                mcp.Tool.Result.error("DONE was not accepted: files you reserved have uncommitted changes: ${std.text.join(changed, ", ")}. Commit your changes and integrate them as the project requires, then send DONE again. If they must stay uncommitted or are not yours, send 'DONE | uncommitted: <reason> | <result>'.")
+            }
+            let status = session.mcp.reply_tool(job.call.id, move result)
+            let text = if status is .Queued { outbound(mut session.mcp) } else { "" }
+            app.edit_results.push(bus_station.transport.Delivery { connection: job.connection, data: text })
+            app.sessions.insert(job.token.clone(), move session)
+        }
+    }
+}

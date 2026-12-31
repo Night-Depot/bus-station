@@ -1,0 +1,427 @@
+/// Entirely synthetic operator screens for trying UI changes: no agent, model,
+/// listener, network or file. Only the lab screen uses it.
+namespace bus_station.protocol
+
+priv struct Sample {
+    id: str, area: str, title: str, artifact: str, question: str, choices: Vec<str>,
+}
+
+/// A made-up tool call that waits for the operator. Nothing ever runs it.
+priv struct MockCall { token: str, id: u64, agent: str, task: str, tool: str }
+
+priv const DESK: str = "DispatchDesk"
+priv const MOCK_REQUEST: str = "переглянь всі відкриті PR в репо і пофікси якщо треба"
+priv const MOCK_ARTIFACT: str = "Mock implementation plan"
+priv const SHORT_CALL: str = "{\"command\":\"npm test -- autosave --run\",\"description\":\"Run the autosave tests\"}"
+priv const MOCK_REVIEW: str = "# Mock implementation plan\n\n1. Reproduce the requested behavior in a synthetic fixture.\n2. Verify the normal path and a recoverable error.\n3. Report the result without editing files or running commands."
+
+priv fn mock_options() -> Vec<str> { ["Validate the main path", "Include an error case", "Check both paths"] }
+
+priv fn samples() -> Vec<Sample> {
+    [
+        .{ id: "LAB-101", area: "search", title: "Workspace search: match file names and snippets",
+            artifact: "Search matching and highlighting", question: "What should appear first when a file name and a text snippet both match?",
+            choices: ["File name matches first", "Strongest match first", "Most recently edited first"] },
+        .{ id: "LAB-102", area: "drafts", title: "Improve draft autosave and recovery after reconnect",
+            artifact: "Autosave and recovery contract", question: "After reconnect, which draft should be visible if both copies changed?",
+            choices: ["Keep local draft", "Compare both drafts", "Use last saved copy"] },
+        .{ id: "LAB-103", area: "notifications", title: "Batch notification settings for shared projects",
+            artifact: "Notification grouping and rollout", question: "Which notification cadence should new shared projects start with?",
+            choices: ["Instant notifications", "Daily digest", "Weekly digest", "No email by default"] },
+        .{ id: "LAB-104", area: "navigation", title: "Список завдань: клавіатурна навігація й пошук без втрати фокусу",
+            artifact: "Клавіатурна навігація та фокус", question: "Після пошуку куди повертати фокус?",
+            choices: ["У поле пошуку", "На вибране завдання", "Зберегти попередній фокус"] },
+        .{ id: "LAB-105", area: "exports", title: "Export filtered reports with dates, columns and Unicode names",
+            artifact: "CSV export compatibility notes", question: "Which date format should be the default for downloaded reports?",
+            choices: ["ISO 8601", "Workspace locale", "Ask on each export"] },
+        .{ id: "LAB-106", area: "a11y", title: "Add accessibility checks to the review drawer",
+            artifact: "Review drawer accessibility spec", question: "When a review drawer opens, where should keyboard focus land?",
+            choices: ["Drawer title", "First actionable control", "Keep focus on the opener"] },
+        .{ id: "LAB-107", area: "uploads", title: "Retry interrupted uploads without duplicating attachments",
+            artifact: "Upload retry state machine", question: "What should happen to incomplete uploads on a second retry failure?",
+            choices: ["Keep an explicit retry action", "Show the original input again", "Save as draft for later"] },
+        .{ id: "LAB-108", area: "timezones", title: "Support localized project dates and timezone overrides",
+            artifact: "Date display and migration matrix", question: "How should timestamps display for a team with no timezone set?",
+            choices: ["Viewer’s timezone", "Workspace default", "UTC with a label"] },
+        .{ id: "LAB-109", area: "settings", title: "Project settings empty states and inline help",
+            artifact: "", question: "Which quick action is most useful in an empty project?",
+            choices: ["Create a first task", "Import existing tasks", "Start from a template"] },
+        .{ id: "LAB-110", area: "activity", title: "Remove duplicate rows in the weekly activity view",
+            artifact: "", question: "",
+            choices: [] },
+        .{ id: "LAB-111", area: "imports", title: "Update test fixtures for the offline import queue",
+            artifact: "", question: "",
+            choices: [] },
+        .{ id: "LAB-112", area: "shortcuts", title: "Improve user-facing labels on keyboard shortcut help",
+            artifact: "", question: "",
+            choices: [] },
+    ]
+}
+
+priv fn draft_preview(sample: Sample, version: str) -> str {
+    let text = "# ${sample.artifact}\n\n${sample.title}\n\nRevision: $version. Synthetic example PR, not an actual file or executable instruction.\n\n**Decision requested:** ${sample.question}\n"
+    let changes = [
+        ("model.rs", "Define the persisted state and defaults for existing projects.", "model_changed", "Preserve old records on read; migration remains additive."),
+        ("service.rs", "Add a bounded service transition with one retry path.", "service_transition", "Preserve the caller's selection and return a typed error."),
+        ("view.rs", "Render focused status, empty state and accessible label together.", "render_status", "Keep selection stable while results arrive."),
+        ("fixtures.rs", "Cover narrow windows, large collections and non-ASCII display.", "test_unicode", "Regression labels: Заплановано · Zürich · 東京 · 👩🏽‍💻."),
+        ("README.md", "Explain expected behavior and the recovery path.", "docs_updated", "Document rollback: remove the optional setting, not the user's data."),
+    ]
+    let number: u64 = 0
+    for (file, purpose, symbol, note) in changes {
+        number += 1
+        let path = "src/${sample.area}/$file"
+        let line = 19 + (number - 1) * 28
+        text.push("\n## $number. $path\n\n$purpose\n\n```diff\n--- a/$path\n+++ b/$path\n@@ -$line,9 +$line,13 @@\n- let display = load_default();\n- let output = format_unchecked(display);\n+ let selection = reconcile(previous, incoming)?;\n+ let output = format_with_context(selection, options)?;\n+ record_transition(\"$symbol\");\n+ // $note\n  Ok(output)\n```\n\nAcceptance evidence: simulated baseline and amended state are compared in one fixture. A long label remains understandable even when the side panel wraps to two or three lines.\n")
+    }
+    "$text\n## Test plan and rollout\n\n- Verify unchanged defaults for existing workspaces.\n- Compare keyboard and mouse paths at 80, 100 and 140 columns.\n- Confirm an unavailable dependency leaves a recoverable draft, not a failed task.\n- Run the same case with Ukrainian, Japanese and emoji labels.\n\nThe requested changes/approval must apply to this exact revision only.\n"
+}
+
+priv fn post(mut app: StationApp, sender: str, request: str, body: str, peer: Option<str>, task: Option<str>, now: f64)
+    -> bus_station.store.Message fails { bus_station.store.Error } {
+    bus_station.store.publish(mut app.station, sender, request, body, peer, task, now)?
+}
+
+priv fn to_operator(mut app: StationApp, seq: u64, now: f64) fails { bus_station.store.Error } {
+    let _ = bus_station.store.forward_private(mut app.station, DESK, seq, "You", .None, now)?
+}
+
+priv fn status(mut app: StationApp, id: str, value: str) fails { bus_station.store.Error } {
+    bus_station.store.set_managed_status(mut app.station, id, value)?
+}
+
+priv fn lab_child(mut app: StationApp, parent: str, role: str, scope: str, task: str, now: f64) -> str
+    fails { bus_station.store.Error } {
+    let child = bus_station.store.allocate_child(mut app.station, parent, role, scope, task, now)?
+    let _ = bus_station.store.publish_managed_assignment(mut app.station, parent, child, task, scope, .None, now)?
+    bus_station.store.record_managed_launch(mut app.station, parent, child, task)?
+    child
+}
+
+/// Twelve fixed tasks in every state that the screens can show.
+pub fn StationApp.seed_lab(mut app: StationApp, now: f64) needs { std.sys.Random }
+    fails { bus_station.store.Error, std.os.Errno } {
+    bus_station.store.register(mut app.station, "You", "operator", now)?
+    bus_station.store.register(mut app.station, DESK, "dispatcher", now)?
+    let _ = bus_station.store.set_responsibility(mut app.station, DESK, "Route the synthetic usability lab", "LAB-DISPATCH")?
+    bus_station.store.mark_managed(mut app.station, DESK)?
+    status(mut app, DESK, "idle")?
+    let i: u64 = 0
+    for sample in samples() {
+        // Later tasks reserve later, so their files list after earlier ones.
+        seed_task(mut app, sample, i, now + i.to_f64() * 0.001)?
+        i += 1
+    }
+    let _ = bus_station.store.operator_followup(mut app.station, "You", "LAB-104", "lab-followup",
+        "Додай ще перевірку фокусу після Escape. Інші завдання не змінюй.", now)?
+    for id in lab_agents(app, now) { read_all(mut app, id)? }
+    read_all(mut app, DESK)?
+}
+
+priv fn seed_task(mut app: StationApp, sample: Sample, i: u64, now: f64) needs { std.sys.Random }
+    fails { bus_station.store.Error, std.os.Errno } {
+    let task = sample.id.clone()
+    let _ = post(mut app, "You", "create-$task", sample.title, .Some(DESK), .Some(task.clone()), now)?
+    let manager = i == 0 || i == 2 || i == 4
+    let owner = bus_station.store.allocate_child(mut app.station, DESK, if manager { "manager" } else { "orchestrator" }, sample.title, task, now)?
+    let assigned = bus_station.store.assign_root(mut app.station, DESK, task, owner, .None, now)?
+    // The lab's Managers have no approved spec, so their launch is recorded
+    // only after they delegate.
+    if !manager { bus_station.store.record_managed_launch(mut app.station, DESK, owner, task)? }
+    if i != 11 {
+        let _ = bus_station.store.claim_task(mut app.station, owner, task, assigned.seq)?
+        status(mut app, owner, if i % 3 == 0 { "idle" } else { "running" })?
+    }
+    let _ = post(mut app, DESK, "status-$task",
+        if i == 11 { "Queued. The task is assigned and waiting for the agent’s next turn." }
+        else { "Assigned. The agent has started reviewing the scope and captured initial checks." },
+        .Some("You"), .Some(task.clone()), now)?
+    // A genuinely queued root, with no work claimed yet.
+    if i == 11 { return }
+
+    let delegates: Vec<str> = []
+    let helper = ""
+    if manager {
+        let implementation = lab_child(mut app, owner, "orchestrator", "Propose the implementation and validation plan", task, now)?
+        let verification = lab_child(mut app, owner, "orchestrator", "Check expected behavior and test matrix", task, now)?
+        helper = lab_child(mut app, implementation, "worker", "Verify the central implementation flow", task, now)?
+        let edge = lab_child(mut app, implementation, "worker", "Check boundary cases and Unicode", task, now)?
+        let checker = lab_child(mut app, verification, "worker", "Exercise a separate test fixture", task, now)?
+        delegates = [implementation, verification, edge, checker]
+        bus_station.store.record_managed_launch(mut app.station, DESK, owner, task)?
+    } else {
+        helper = lab_child(mut app, owner, "worker", "Check acceptance criteria and implementation details", task, now)?
+        delegates = [lab_child(mut app, owner, "worker", "Verify edge cases on a separate fixture", task, now)?]
+    }
+    status(mut app, helper, if i % 2 == 0 { "running" } else { "idle" })?
+    let states = ["done", "queued", "blocked", "stopped"]
+    for j in 0..delegates.len() { status(mut app, delegates[j], states[(i + j) % 4])? }
+
+    if !sample.choices.is_empty() {
+        let question = bus_station.store.ask_operator(mut app.station, helper, task, "decision-$task", sample.question, sample.choices, now)?
+        to_operator(mut app, question.seq, now)?
+        if i % 2 == 0 {
+            let more = bus_station.store.ask_operator(mut app.station, owner, task, "rollout-$task",
+                "Should the new default affect existing projects or only projects created later?",
+                ["Keep existing behavior", "Apply to future projects only"], now)?
+            to_operator(mut app, more.seq, now)?
+        }
+    }
+    if i < 6 {
+        let asked = post(mut app, helper, "freeform-$task",
+            if i == 3 { "QUESTION | Яке формулювання підказки залишити для нового користувача, якщо пошук не має результатів?" }
+            else { "QUESTION | What wording should the operator see when this operation cannot complete?" },
+            .Some(DESK), .Some(task.clone()), now)?
+        to_operator(mut app, asked.seq, now)?
+    }
+    if !sample.artifact.is_empty() {
+        let submitter = if i % 2 == 0 { helper.clone() } else { owner.clone() }
+        let version = if i == 0 { "r3" } else { "r1" }
+        let _ = bus_station.store.request_review(mut app.station, submitter, task, sample.artifact, version, draft_preview(sample, version), std.Uuid.v4()?.text(), now)?
+        if i == 0 {
+            // A decision in the past, so it is not pending and does not
+            // replace the main artifact.
+            let glossary = bus_station.store.request_review(mut app.station, submitter, task, "Search glossary", "r2",
+                "Normalization distinguishes character equivalence from display width.", std.Uuid.v4()?.text(), now)?
+            app.operator_decide_review(glossary.id, "r2", true, "Keep the terminology consistent with Settings.", now)?
+        }
+        let _ = bus_station.store.reserve_many(mut app.station, helper, ["src/${sample.area}/service.rs"], 1800, now)?
+        if i % 2 == 0 { let _ = bus_station.store.reserve_many(mut app.station, owner, ["tests/${sample.area}_regression.rs"], 1800, now)? }
+    } else if i == 9 {
+        let done = post(mut app, owner, "lab-activity-done", "DONE | duplicate rows removed | 8 regression cases passed", .Some(DESK), .Some(task.clone()), now)?
+        to_operator(mut app, done.seq, now)?
+        status(mut app, owner, "done")?
+        status(mut app, helper, "done")?
+    } else if i == 10 {
+        bus_station.store.block_owned_root_tasks(mut app.station, owner, now)?
+        status(mut app, owner, "stopped")?
+        status(mut app, helper, "blocked")?
+    }
+    if i < 4 {
+        let _ = post(mut app, helper, "lab-global-$task", "Fixture note: ${sample.area} smoke checks collected; no external services contacted.", .None, .None, now)?
+    }
+}
+
+priv fn lab_agents(app: StationApp, now: f64) -> Vec<str> {
+    let ids: Vec<str> = []
+    for row in bus_station.store.responsibility_directory(app.station, now) {
+        if row.id != DESK { ids.push(row.id.clone()) }
+    }
+    ids
+}
+
+/// Take the seeded private messages as read. Everything that the operator
+/// sees stays.
+priv fn read_all(mut app: StationApp, id: str) fails { bus_station.store.Error } {
+    while bus_station.store.managed_next_private(app.station, id)? is .Some(msg) {
+        bus_station.store.managed_ack_private(mut app.station, id, msg.seq)?
+    }
+}
+
+priv fn notify(mut app: StationApp, task: str, seq: u64, body: str, now: f64) fails { bus_station.store.Error } {
+    let _ = post(mut app, DESK, "mock-progress-$seq", body, .Some("You"), .Some(task.clone()), now)?
+}
+
+/// A Write that is taller than most windows, so its card starts folded.
+priv fn long_call() -> str {
+    let content = "import { openDrawer } from \"./drawer\";\n"
+    for name in ["moves focus to the title", "keeps Tab inside", "closes on Escape", "returns focus to the opener",
+        "names the dialog", "announces the revision", "keeps contrast in dark mode", "works at 200% zoom"] {
+        content.push("\ntest(\"$name\", async () => {\n  const drawer = await openDrawer();\n  const report = await drawer.audit(\"$name\");\n  expect(report.violations).toEqual([]);\n  await drawer.close();\n});\n")
+    }
+    "{\"file_path\":\"tests/a11y/review_drawer.test.ts\",\"content\":${std.json.encode(content)}}"
+}
+
+/// Ask like a managed agent's turn does, through the same ledger.
+priv fn ask_lab(mut app: StationApp, agent: str, task: str, tool: str, input: str)
+    needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let token = app.open_approval_turn(agent, .Some(task.clone()))?
+    let call = bus_station.approvals.Call {}
+    if app.approvals.ask(token, call, tool, std.json.Value.parse(input) ?? .Null, monotonic_ms()) is .Pending(id) {
+        app.mock_calls.push(MockCall { token: move token, id, agent: agent.clone(), task: task.clone(), tool: tool.clone() })
+    }
+}
+
+/// Two agents that wait for permission from the start: a short call and a
+/// folded one.
+pub fn StationApp.seed_lab_approvals(mut app: StationApp) needs { std.sys.Clock, std.sys.Random }
+    fails { bus_station.store.Error, std.os.Errno } {
+    for card in bus_station.store.operator_tasks(app.station, "You")? {
+        if card.id == "LAB-102" { ask_lab(mut app, card.owner, card.id, "Bash", SHORT_CALL)? }
+        if card.id == "LAB-106" { ask_lab(mut app, card.owner, card.id, "Write", long_call())? }
+    }
+}
+
+/// Each agent says in the chat what was decided about its call.
+priv fn answer_mock_calls(mut app: StationApp, now: f64) needs { std.sys.Clock } fails { bus_station.store.Error } {
+    let i: u64 = 0
+    while i < app.mock_calls.len() {
+        let call = app.mock_calls[i].clone()
+        let decided = match app.approvals.take_result(call.token, call.id, monotonic_ms()) {
+            .Waiting => {
+                i += 1
+                continue
+            },
+            .Allowed(_) => "you allowed this ${call.tool} call once",
+            .Denied(outcome) => if outcome == .Declined { "you denied this ${call.tool} call" } else { "this ${call.tool} call closed without your decision" },
+        }
+        let _ = try app.mock_calls.remove(i)
+        app.close_approval_turn(call.token)
+        let answer = post(mut app, call.agent, "mock-approval-${call.id}", "Mock: $decided. Nothing was run.", .Some(DESK), .Some(call.task.clone()), now)?
+        to_operator(mut app, answer.seq, now)?
+    }
+}
+
+/// The calls that still wait end with the lab, unapproved.
+pub fn StationApp.close_lab(mut app: StationApp) {
+    for call in std.mem.take(mut app.mock_calls) { app.close_approval_turn(call.token) }
+}
+
+priv fn mock_new_task(mut app: StationApp, source: bus_station.store.Message, task: str, now: f64)
+    needs { std.sys.Clock, std.sys.Random } fails { bus_station.store.Error, std.os.Errno } {
+    let wanted = source.body.trim()
+    if std.text.eq_ignore_ascii_case(wanted, "test-data: dispatcher failure") {
+        bus_station.store.report_dispatch_failure(mut app.station, DESK, source.seq,
+            "Mock provider could not load its test configuration. task_id=fixture ref=42 /Users/mock/workspace token=fixture-secret", now)?
+        return
+    }
+    let cards = bus_station.store.dispatcher_task_cards(app.station, DESK)?
+    for card in cards { if card.id == task { return } }
+    if cards.len() >= samples().len() + 8 {
+        notify(mut app, task, source.seq, "Mock: this lab has reached its eight-new-task limit. Restart the lab for a fresh session.", now)?
+        return
+    }
+    let owner = bus_station.store.allocate_child(mut app.station, DESK, "orchestrator", "Simulate a scoped plan and its operator review", task, now)?
+    let assigned = bus_station.store.assign_root(mut app.station, DESK, task, owner, .None, now)?
+    bus_station.store.record_managed_launch(mut app.station, DESK, owner, task)?
+    let _ = bus_station.store.claim_task(mut app.station, owner, task, assigned.seq)?
+    if std.text.eq_ignore_ascii_case(wanted, "test-data: agent stopped") {
+        // What the ledger holds after a managed agent's provider turn failed.
+        bus_station.store.block_owned_root_tasks(mut app.station, owner, now)?
+        status(mut app, owner, "blocked")?
+        let stopped = post(mut app, owner, "blocked-$task",
+            "BLOCKED | $owner | Mock agent session ended (exit status: 1). task_id=fixture /Users/mock/workspace token=fixture-secret",
+            .Some(DESK), .None, now)?
+        to_operator(mut app, stopped.seq, now)?
+        return
+    }
+    if std.text.eq_ignore_ascii_case(wanted, "test-data: approval") {
+        status(mut app, owner, "idle")?
+        ask_lab(mut app, owner, task, "Bash", SHORT_CALL)?
+        return
+    }
+    if wanted == MOCK_REQUEST { let _ = bus_station.store.set_initial_semantic_title(mut app.station, DESK, task, "Рев’ю відкритих PR") }
+    status(mut app, owner, "idle")?
+    notify(mut app, task, source.seq, "Mock: $owner read the request, started the task, and is waiting on one choice.", now)?
+    let question = bus_station.store.ask_operator(mut app.station, owner, task, "mock-acceptance-choice",
+        "What should this simulated validation cover?", mock_options(), now)?
+    to_operator(mut app, question.seq, now)?
+}
+
+priv fn mock_answered(mut app: StationApp, id: str, event: bus_station.store.Message, task: str, generated: bool, now: f64)
+    needs { std.sys.Random } fails { bus_station.store.Error, std.os.Errno } {
+    let option = ""
+    for line in event.body.lines() { option = line.clone() }
+    if !generated || !mock_options().contains(option) {
+        notify(mut app, task, event.seq, "Mock: the agent received your answer and recorded it on this task.", now)?
+        return
+    }
+    let _ = bus_station.store.request_review(mut app.station, id, task, MOCK_ARTIFACT, "r1", "$MOCK_REVIEW\n\nSelected validation: $option.", std.Uuid.v4()?.text(), now)?
+    if bus_station.store.root_original(app.station, DESK, task) is .Some(request) {
+        if request.body.trim() == MOCK_REQUEST {
+            if bus_station.store.reserve_task_title_job(mut app.station, id, event, "The open PR fixes are planned") is .Some(job) {
+                let _ = bus_station.store.apply_task_title_job(mut app.station, id, job, "Виправлення відкритих PR")
+            }
+        }
+    }
+    notify(mut app, task, event.seq, "Mock: choice received. The implementation plan is ready for your review.", now)?
+}
+
+priv fn decision_field(decision: std.json.Value, name: str) -> str { (decision.get(name) ?? .Null).as_str() ?? "" }
+
+/// Only the decision in the ledger moves the mock on, never its wording.
+priv fn mock_decided(mut app: StationApp, id: str, event: bus_station.store.Message, metadata: str, task: str, generated: bool, now: f64)
+    needs { std.sys.Random } fails { bus_station.store.Error, std.os.Errno } {
+    let decision = std.json.Value.parse(metadata) ?? .Null
+    let review = bus_station.store.review_status(app.station, id, decision_field(decision, "id"))?
+    if review.task_id != task || review.revision != decision_field(decision, "revision") || review.status != decision_field(decision, "status") { return }
+    let own = generated && review.title == MOCK_ARTIFACT
+    if review.status == "approved" && own {
+        let result = post(mut app, id, "mock-result-${event.seq}", "DONE | Mock result: the approved plan passed its simulated checks. No files were changed.", .Some(DESK), .Some(task.clone()), now)?
+        to_operator(mut app, result.seq, now)?
+        status(mut app, id, "done")?
+    } else if review.status == "approved" {
+        notify(mut app, task, event.seq, "Mock: the agent verified approval of this exact revision.", now)?
+    } else if own && review.revision == "r1" {
+        let _ = bus_station.store.request_review(mut app.station, id, task, MOCK_ARTIFACT, "r2",
+            "${review.preview}\n\n## Revision r2\n\nThe mock agent added an explicit edge-case assertion after operator feedback.", std.Uuid.v4()?.text(), now)?
+        notify(mut app, task, event.seq, "Mock: feedback received; revision r2 is ready for review.", now)?
+    } else if review.status == "changes_requested" {
+        notify(mut app, task, event.seq, "Mock: the agent received your requested changes and kept the task open.", now)?
+    }
+}
+
+priv fn consume_mock_event(mut app: StationApp, id: str, event: bus_station.store.Message, task: str, now: f64)
+    needs { std.sys.Random } fails { bus_station.store.Error, std.os.Errno } {
+    if event.sender != DESK { return }
+    let generated = true
+    for sample in samples() { if sample.id == task { generated = false } }
+    let decided = "REVIEW | Operator artifact decision (verify via review_status) | "
+    if event.request_id.starts_with("operator-answer-") {
+        mock_answered(mut app, id, event, task, generated, now)?
+    } else if event.request_id.starts_with("followup-") && event.body.starts_with("TASK UPDATE |") {
+        notify(mut app, task, event.seq, "Mock: the agent incorporated your update into this task. No new task was created.", now)?
+    } else if event.body.starts_with(decided) {
+        mock_decided(mut app, id, event, event.body[decided.len()..event.body.len()].clone(), task, generated, now)?
+    }
+}
+
+/// Answer what the operator did since the last step. Presence shows that the
+/// simulated agents are ready, not that a model works.
+pub fn StationApp.react_lab(mut app: StationApp, step: u64, now: f64) needs { std.sys.Clock, std.sys.Random }
+    fails { bus_station.store.Error, std.os.Errno } {
+    answer_mock_calls(mut app, now)?
+    for _ in 0..12 {
+        let .Some(msg) = bus_station.store.managed_next_private(app.station, DESK)? else { break }
+        if bus_station.store.is_archive_finished_control(msg) {
+            let result = bus_station.store.archive_agents(mut app.station, DESK, msg.seq, .AllFinished, Set.new(), now, app.settings.limits.archived)?
+            let names = if result.archived.is_empty() { "none" } else { std.text.join(result.archived, ", ") }
+            let _ = post(mut app, DESK, "mock-archive-${msg.seq}",
+                "Mock: Archived from Agents: $names. Other simulated agents and all chat and task history were retained.", .Some("You"), .None, now)?
+        } else if msg.sender == "You" && !bus_station.store.is_attached_source(app.station, msg.seq) && msg.task_id is .Some(task) {
+            mock_new_task(mut app, msg, task, now)?
+        }
+        bus_station.store.managed_ack_private(mut app.station, DESK, msg.seq)?
+    }
+    for row in bus_station.store.responsibility_directory(app.station, now) {
+        if row.id == DESK { continue }
+        let state = row.status ?? ""
+        if step % 20 == 0 && (state == "queued" || state == "running" || state == "idle") {
+            bus_station.store.touch(mut app.station, row.id, false, now)?
+        }
+        for _ in 0..4 {
+            let .Some(event) = bus_station.store.managed_next_private(app.station, row.id)? else { break }
+            if event.task_id is .Some(task) { consume_mock_event(mut app, row.id, event, task, now)? }
+            bus_station.store.managed_ack_private(mut app.station, row.id, event.seq)?
+        }
+    }
+    bus_station.store.touch(mut app.station, DESK, false, now)?
+}
+
+/// One of at most forty progress messages. The same step again adds nothing.
+pub fn StationApp.tick_lab(mut app: StationApp, step: u64, now: f64) fails { bus_station.store.Error } {
+    if step >= 40 { return }
+    let messages = [
+        "Simulated check completed; the existing review is still waiting for your decision.",
+        "Simulated fixture updated; the agent is checking narrow-terminal behavior.",
+        "Simulated validation finished; no change to the pending review revision.",
+        "Simulated progress: the agent checked the normal and recovery paths.",
+    ]
+    let sample = samples()[step % 8].clone()
+    let _ = post(mut app, DESK, "lab-tick-$step", "${sample.title} ${messages[(step / 2) % 4]}", .Some("You"), .Some(sample.id.clone()), now)?
+}
+
+/// Tell the operator in the chat that the simulation ended.
+pub fn StationApp.lab_failed(mut app: StationApp, step: u64, reason: str, now: f64) {
+    let _ = try post(mut app, DESK, "ux-simulator-error-$step", "Mock simulator stopped: $reason", .Some("You"), .None, now)
+}

@@ -1,0 +1,229 @@
+/// Permission prompts of running managed turns. The HTTP side can only ask.
+/// Listing and deciding are calls for the foreground host in this process.
+namespace bus_station.protocol
+
+@derive(std.Json)
+priv struct PromptArgs {
+    tool_name: str,
+    input: std.json.Value,
+    tool_use_id: Option<str> = .None,
+}
+
+/// What the permission hook of Codex sends. A request of Codex names no call.
+@derive(std.Json)
+priv struct HookPrompt {
+    tool_name: str,
+    tool_input: std.json.Value,
+    tool_use_id: Option<str> = .None,
+    cwd: Option<str> = .None,
+}
+
+/// One prompt whose connection stays open until there is an outcome.
+priv struct Prompt {
+    connection: http.ConnId,
+    token: str,
+    id: u64,
+    client: PromptClient,
+}
+
+priv enum PromptClient {
+    Claude { call: mcp.CallId, mcp: mcp.Session },
+    CodexHook,
+}
+
+priv fn monotonic_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+/// Accept prompts for one managed turn at `/approval/{token}` until the
+/// returned token is closed. Give the token only to that turn's client.
+pub fn StationApp.open_approval_turn(mut app: StationApp, agent: str, task_id: Option<str>) -> str
+    needs { std.sys.Random } fails { std.os.Errno } {
+    let token = std.Uuid.v4()?.text()
+    let _ = app.approvals.open_turn(token, agent, task_id)
+    app.log.hide(token)
+    token
+}
+
+/// End a turn on every path. Its waiting prompts are answered unapproved.
+pub fn StationApp.close_approval_turn(mut app: StationApp, token: str) {
+    app.approvals.close_turn(token)
+}
+
+/// Time the turn spent waiting for the operator, to leave out of its limit.
+pub fn StationApp.approval_paused_ms(app: StationApp, token: str) -> u64 needs { std.sys.Clock } {
+    app.approvals.paused(token, monotonic_ms())
+}
+
+/// Foreground only: the prompts that wait for a decision, oldest first.
+pub fn StationApp.pending_approvals(mut app: StationApp) -> Vec<bus_station.approvals.Request>
+    needs { std.sys.Clock } {
+    app.approvals.pending(monotonic_ms())
+}
+
+/// Foreground only: false when that prompt is already closed.
+pub fn StationApp.decide_approval(mut app: StationApp, id: u64, allow: bool) -> bool needs { std.sys.Clock } {
+    if !app.approvals.decide(id, allow, monotonic_ms()) { return false }
+    log_card_end(mut app, "$id", if allow { "allowed" } else { "denied" })
+    true
+}
+
+priv fn member(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    (try value.get(key)).ok()
+}
+
+/// A media type list names this type, whatever its parameters.
+priv fn names_media(header: Option<str>, essence: str) -> bool {
+    for part in (header ?? "").split(",") {
+        if std.text.eq_ignore_ascii_case(part.split(";")[0].trim(), essence) { return true }
+    }
+    false
+}
+
+/// A session that serves a single request, as every POST here stands alone.
+priv fn prompt_session(first: str) -> mcp.Session fails { mcp.Error } {
+    let cfg = mcp.Session.Config.new(bus_station.approvals.SERVER.clone(), "0.9.4")
+    cfg.max_message_bytes = bus_station.approvals.MAX_PROMPT_BYTES
+    let session = mcp.Session.new(move cfg, mcp.Catalog.new(mcp.Catalog.Spec { tools: [
+        tool("permission_prompt", "Ask the operator about one tool call. Used by the Claude client only.",
+            "\"tool_name\":{\"type\":\"string\"},\"input\":{\"type\":\"object\"},\"tool_use_id\":{\"type\":[\"string\",\"null\"]}",
+            "\"tool_name\",\"input\"")?,
+    ] })?)?
+    if first != "initialize" {
+        let _ = session.feed(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"stateless\",\"version\":\"0\"}}}"))
+        let _ = session.feed(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))
+        let _ = session.take_outbound()
+    }
+    session
+}
+
+/// Take one prompt to the operator, or give its immediate result.
+priv fn submit_prompt(mut app: StationApp, token: str, call: mcp.Tool.Call, rpc: Option<bus_station.approvals.RpcId>,
+    now_ms: u64) -> Result<u64, mcp.Tool.Result> {
+    let args = call.decode<PromptArgs>() catch {
+        std.json.Bad { .. } => return .Err(mcp.Tool.Result.error("invalid tool arguments")),
+    }
+    if !args.input.is_object() { return .Err(mcp.Tool.Result.error("invalid tool arguments")) }
+    let inbound = bus_station.approvals.Call { rpc_id: rpc.clone(), tool_use_id: args.tool_use_id.clone() }
+    match app.approvals.ask(token, inbound, args.tool_name, args.input, now_ms) {
+        .Pending(id) => .Ok(id),
+        .Finished(outcome) => .Err(mcp.Tool.Result.text(
+            bus_station.approvals.Completion.Denied(outcome).reply() ?? "")),
+    }
+}
+
+priv fn approval_route(mut app: StationApp, connection: http.ConnId, req: bus_station.transport.Request, token: str,
+    now: bus_station.transport.Time) -> bus_station.transport.Action {
+    if !app.approvals.is_open(token) { return response(404) }
+    if req.method != "POST" { return response(405) }
+    if !names_media(req.header("accept"), "application/json") || !names_media(req.header("accept"), "text/event-stream") {
+        return response(406)
+    }
+    if !names_media(req.header("content-type"), "application/json") { return response(415) }
+    let message = std.json.decode<std.json.Value>(req.body) ?? std.json.Value.Null
+    let method = if member(message, "method") is .Some(name) { name.as_str() ?? "" } else { "" }
+    let session = prompt_session(method) catch { e => return response(500, e.message) }
+    if session.feed(std.bytes.of_str(req.body)) is .Some(event) {
+        match event {
+            .CallTool { call } => {
+                let rpc: Option<bus_station.approvals.RpcId> = if member(message, "id") is .Some(id) { bus_station.approvals.rpc_id(id) } else { .None }
+                match submit_prompt(mut app, token, call, rpc, now.monotonic_ms) {
+                    .Ok(id) => {
+                        app.prompts.push(Prompt { connection, token: token.clone(), id, client: .Claude { call: call.id, mcp: move session } })
+                        return .Stream
+                    },
+                    .Err(result) => { let _ = session.reply_tool(call.id, result.clone()) },
+                }
+            },
+            // The session accepted this notice, so it is well formed.
+            .Cancelled { .. } => {
+                if member(message, "params") is .Some(params) && member(params, "requestId") is .Some(id) &&
+                    bus_station.approvals.rpc_id(id) is .Some(rpc) {
+                    app.approvals.cancel(token, rpc, now.monotonic_ms)
+                }
+            },
+            _ => (),
+        }
+    }
+    let text = outbound(mut session)
+    if text.is_empty() { response(202) } else { json_response(text) }
+}
+
+/// The hook reads the same event format whether or not it had to wait.
+priv fn hook_response(answer: str) -> bus_station.transport.Action {
+    .Reply(bus_station.transport.Response {
+        status: 200, headers: [bus_station.transport.Header { name: "content-type", value: "text/event-stream" }],
+        body: "data: $answer\n\n",
+    })
+}
+
+/// Everything that the operator decides on: the tool input and its directory.
+priv fn hook_input(prompt: HookPrompt) -> std.json.Value {
+    let .Object { keys, values } = prompt.tool_input else { return .Null }
+    let input = std.json.object()
+    let named = false
+    for i in 0..keys.len() {
+        if keys[i] == "cwd" { named = true }
+        input.push(keys[i], values[i])
+    }
+    if prompt.cwd is .Some(cwd) { input.push(if named { "turn cwd" } else { "cwd" }, .Str { value: cwd.clone() }) }
+    std.json.ObjectBuilder.finish(move input)
+}
+
+/// One request of the Codex hook at `/approval/{token}/codex`.
+priv fn hook_route(mut app: StationApp, connection: http.ConnId, req: bus_station.transport.Request, token: str,
+    now: bus_station.transport.Time) -> bus_station.transport.Action {
+    if !app.approvals.is_open(token) { return response(404) }
+    if req.method != "POST" { return response(405) }
+    if !names_media(req.header("content-type"), "application/json") { return response(415) }
+    let prompt = std.json.decode<HookPrompt>(req.body) catch { std.json.Bad { .. } => return response(400) }
+    if !prompt.tool_input.is_object() { return response(400) }
+    if prompt.tool_name == "request_permissions" {
+        // One click would hold for the whole turn.
+        return hook_response(bus_station.approvals.hook_denial(
+            "The operator approves single tool calls only, not permissions for the whole turn. Run the call itself and ask for that."))
+    }
+    let call = bus_station.approvals.Call { tool_use_id: prompt.tool_use_id.clone() }
+    match app.approvals.ask(token, call, prompt.tool_name, hook_input(prompt), now.monotonic_ms) {
+        .Pending(id) => {
+            app.prompts.push(Prompt { connection, token: token.clone(), id, client: .CodexHook })
+            .Stream
+        },
+        .Finished(outcome) => hook_response(bus_station.approvals.Completion.Denied(outcome).hook_reply() ?? ""),
+    }
+}
+
+/// Answer the prompts that were decided, expired or closed since the last turn.
+priv fn finish_prompts(mut app: StationApp, mut deliveries: Vec<bus_station.transport.Delivery>, now_ms: u64) {
+    let i: u64 = 0
+    while i < app.prompts.len() {
+        let result = app.approvals.take_result(app.prompts[i].token, app.prompts[i].id, now_ms)
+        if result is .Waiting {
+            i += 1
+            continue
+        }
+        let .Ok(prompt) = try app.prompts.remove(i) else { break }
+        let Prompt { connection, client, .. } = prompt
+        let data = match move client {
+            .Claude { call, mcp: session } => {
+                let _ = session.reply_tool(call, mcp.Tool.Result.text(result.reply() ?? ""))
+                outbound(mut session)
+            },
+            .CodexHook => result.hook_reply() ?? "",
+        }
+        deliveries.push(bus_station.transport.Delivery { connection, data })
+    }
+}
+
+/// A client that dropped its request no longer waits for an approval.
+priv fn withdraw_prompts(mut app: StationApp, connection: http.ConnId, now_ms: u64) {
+    let i: u64 = 0
+    while i < app.prompts.len() {
+        if app.prompts[i].connection == connection {
+            let .Ok(prompt) = try app.prompts.remove(i) else { break }
+            app.approvals.withdraw(prompt.token, prompt.id, now_ms)
+        } else {
+            i += 1
+        }
+    }
+}

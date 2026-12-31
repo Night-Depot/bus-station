@@ -1,0 +1,51 @@
+namespace bus_station.codex_hook
+
+test "the hook setting is one TOML line around a quoted shell command" {
+    let command = hook_command(7788)
+    assert command.starts_with("/bin/sh -c 'answer=$$(/usr/bin/curl -q -fs --noproxy \"*\" --max-time 3800 ")
+    assert command.contains("\"http://127.0.0.1:7788/approval/$$BUS_STATION_APPROVAL_TOKEN/codex\"")
+    assert command.ends_with("exit 2'") && !command.contains("\\") && !command.contains("\n")
+    let setting = hook_setting(7788)
+    assert setting.starts_with("hooks.PermissionRequest=[{matcher=\"Bash|apply_patch|write_stdin|request_permissions\",hooks=[{type=\"command\",command=\"/bin/sh -c 'answer=")
+    assert setting.contains("--noproxy \\\"*\\\"") && setting.ends_with(",timeout=3900}]}]")
+    assert trust_setting("a\"b\\c\u{7F}", "sha256:1") == "hooks.state={\"a\\\"b\\\\c\\u007F\"={trusted_hash=\"sha256:1\"}}"
+}
+
+test "only the hook of our own arguments is trusted" {
+    let answer = "{\"id\":1,\"result\":{\"data\":[{\"cwd\":\"/\",\"hooks\":[{\"source\":\"project\",\"eventName\":\"permissionRequest\",\"key\":\"p\",\"currentHash\":\"h1\"},{\"source\":\"sessionFlags\",\"eventName\":\"stop\",\"key\":\"s\",\"currentHash\":\"h2\"}OURS]}]}}"
+    assert listed_hook(std.json.Value.parse(answer.replace("OURS", ""))?).is_none()
+    let ours = ",{\"source\":\"sessionFlags\",\"eventName\":\"permissionRequest\",\"key\":\"ours\",\"currentHash\":\"h3\"}"
+    assert listed_hook(std.json.Value.parse(answer.replace("OURS", ours))?) == .Some(("ours", "h3"))
+    assert listed_hook(std.json.Value.parse("{\"id\":1,\"error\":{}}")?).is_none()
+}
+
+/// The end of a lookup with a Codex that runs this script.
+priv fn look_up(folder: str, script: str, limit: u64) -> Found
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let codex = "$folder/codex"
+    std.sys.write_text(codex, "#!/bin/sh\n$script\n")?
+    let chmod = std.sys.command("/bin/chmod")
+    chmod.args = ["700", codex.clone()]
+    let _ = std.sys.Process.run(chmod)?
+    let now = std.sys.Clock.now()
+    let .Some(lookup) = Lookup.start(codex, "/", 7788, now) else { return .Unavailable }
+    defer { lookup.close() }
+    loop {
+        let found = lookup.step(if std.sys.Clock.now() - now > limit { now + LOOKUP_NS } else { now })
+        if !(found is .Waiting) { return found }
+    }
+}
+
+test "a lookup takes the hash from the app-server or gives up" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("codex-hook")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let hook = "{\"source\":\"sessionFlags\",\"eventName\":\"permissionRequest\",\"key\":\"ours\",\"currentHash\":\"h3\"}"
+        let talk = "read a; echo '{\"id\":0,\"result\":{}}'; read b; read c; echo '{\"method\":\"note\"}'; echo '{\"id\":1,\"result\":{\"data\":[{\"hooks\":[$hook]}]}}'; sleep 60"
+        assert look_up(folder.path(), talk, 60_000_000_000)? is .Trusted(arguments) &&
+            arguments == ["-c", hook_setting(7788), "-c", "hooks.state={\"ours\"={trusted_hash=\"h3\"}}"]
+        assert look_up(folder.path(), "exit 1", 60_000_000_000)? is .Unavailable
+        assert look_up(folder.path(), "read a; echo '{\"id\":0,\"error\":{}}'; sleep 60", 60_000_000_000)? is .Unavailable
+        assert look_up(folder.path(), "sleep 60", 100_000_000)? is .Unavailable
+    }
+}

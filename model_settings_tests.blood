@@ -1,0 +1,99 @@
+namespace bus_station.model_config
+
+priv fn listed(provider: bus_station.managed_provider.Provider, id: str, label: str) -> Listed {
+    Listed { model: Model { provider, id: id.clone() }, label: label.clone() }
+}
+
+priv fn saved_settings(home: str) -> Settings needs { std.sys.Fs } fails { bus_station.CliError, std.Malformed } {
+    resolve_all(home, "", .None)?
+}
+
+priv fn refusal(settings: Settings, role: Role) -> str {
+    let _ = settings.checked(role) catch { bus_station.CliError { message } => return message }
+    ""
+}
+
+test "a catalog answer keeps usable rows once, with clean labels" {
+    let answer = std.json.Value.parse("{\"response\":{\"response\":{\"models\":[{\"value\":\"opus\",\"displayName\":\"O\\u001bpus\"},{\"value\":\"opus\"},{\"value\":\"--bad\"},{\"value\":\"x\",\"hidden\":true},{\"value\":\"sonnet\"},7]}}}")?
+    let rows = catalog_rows(answer, .Claude)
+    assert rows.len() == 2 && rows[0].label == "Opus" && rows[1].label == "sonnet"
+    assert catalog_rows(std.json.Value.parse("{\"result\":{\"data\":[{\"model\":\"gpt\",\"displayName\":\"GPT\"}]}}")?, .Codex)[0].model.id == "gpt"
+    assert catalog_rows(.Null, .Codex).is_empty()
+    assert Catalog.of(.None, .None).models.len() == 3
+    assert Catalog.of(.None, .Some([listed(.Codex, "gpt", "GPT")])).models.len() == 4
+}
+
+test "a choice is saved for its role alone and survives a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("role-models")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let home = dir.path()
+        let settings = saved_settings(home)?
+        assert !settings.needs_catalog()
+        settings.choose(.Manager, Model { provider: .Codex, id: "gpt-x" })?
+        assert settings.model(.Manager).id == "gpt-x" && settings.model(.Dispatcher).id == "haiku"
+        let path = "$home/.config/bus-station/role-models.json"
+        assert std.sys.Fs.read_text(path)? == "{\n  \"manager\": {\n    \"provider\": \"codex\",\n    \"id\": \"gpt-x\"\n  }\n}\n"
+        let again = saved_settings(home)?
+        assert again.model(.Manager).provider is .Codex && again.needs_catalog()
+        assert (try settings.choose(.Manager, Model { provider: .Codex, id: "--x" })).is_err()
+        // A file that was broken meanwhile is not overwritten.
+        std.sys.write_text(path, "{")?
+        assert (try settings.choose(.Manager, Model { provider: .Claude, id: "opus" })).is_err()
+        assert std.sys.Fs.read_text(path)? == "{" && settings.model(.Manager).id == "gpt-x"
+    }
+}
+
+test "a saved model is used only after a catalog confirms it" {
+    let settings = Settings.haiku()
+    settings.models.manager = Model { provider: .Codex, id: "gpt-x" }
+    settings.models.orchestrator = Model { provider: .Claude, id: "opus" }
+    settings.guarded = [.Dispatcher, .Manager, .Orchestrator]
+    settings.pending = true
+    assert refusal(settings, .Dispatcher).starts_with("Checking the saved Dispatcher model.")
+    settings.pending = false
+    assert refusal(settings, .Dispatcher) == ""
+    assert refusal(settings, .Manager).starts_with("Manager model Codex / gpt-x is unavailable or could not be verified.")
+    assert refusal(settings, .Orchestrator).contains("no fallback was used")
+    settings.catalog = Catalog.of(.Some([listed(.Claude, "haiku", "Haiku 9")]), .Some([listed(.Codex, "gpt-x", "GPT X")]))
+    assert refusal(settings, .Manager) == "" && refusal(settings, .Orchestrator) == ""
+    assert settings.label(settings.model(.Manager)) == "GPT X"
+    settings.catalog = Catalog.of(.None, .Some([listed(.Codex, "gpt-y", "GPT Y")]))
+    assert refusal(settings, .Manager).contains("gpt-x")
+}
+
+test "a worker model has to be in the station catalog" {
+    let settings = Settings.haiku()
+    assert settings.offered("claude:opus")?.id == "opus"
+    for choice in ["opus", "other:opus", "codex:gpt", "claude:"] { assert (try settings.offered(choice)).is_err() }
+}
+
+test "agent limits are saved beside the models and keep to their range" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("agent-limits")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let home = dir.path()
+        let settings = saved_settings(home)?
+        assert settings.limits == Limits { active: 20, archived: 20 }
+        settings.choose(.Manager, Model { provider: .Codex, id: "gpt-x" })?
+        settings.choose_limits(Limits { active: 30, archived: 5 })?
+        let again = saved_settings(home)?
+        assert again.limits == Limits { active: 30, archived: 5 } && again.model(.Manager).id == "gpt-x"
+        assert (try settings.choose_limits(Limits { active: 0, archived: 5 })).is_err()
+        assert (try settings.choose_limits(Limits { active: 5, archived: 101 })).is_err()
+        assert settings.limits == Limits { active: 30, archived: 5 }
+        let path = "$home/.config/bus-station/role-models.json"
+        std.sys.write_text(path, "{\"active_agents\": 0}")?
+        let broken: Option<Settings> = try saved_settings(home)
+        assert broken.is_none()
+    }
+}
+
+test "settings handed over by a version without limits get the usual ones" {
+    let settings = Settings.haiku()
+    let now = ",\"limits\":{\"active\":20,\"archived\":20}"
+    let text = std.json.encode(settings)
+    assert text.contains(now)
+    let old = std.json.decode<Settings>(text.replace(now, ""))?
+    assert old.limits == Limits { active: 20, archived: 20 } && old.model(.Manager).id == "haiku"
+}

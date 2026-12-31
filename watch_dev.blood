@@ -1,0 +1,425 @@
+/// Rebuilds the station for `--watch` and has each new version checked before it
+/// may replace the running one. The host does the replacement.
+namespace bus_station.watch_dev
+
+const SCAN_NS: u64 = 200_000_000
+const DEBOUNCE_NS: u64 = 350_000_000
+const BUILD_NS: u64 = 180_000_000_000
+const CHECK_NS: u64 = 5_000_000_000
+// A busy machine can delay a good candidate past the limit once or twice.
+const CHECK_TRIES: u64 = 3
+/// The first line of a candidate that can go on with the state.
+pub const READY: str = "ready"
+const MAX_REPLY: u64 = 4096
+/// What the session log gets of the compiler's errors.
+const MAX_ERRORS: u64 = 16 * 1024
+
+@derive(std.Json)
+struct FileStamp {
+    path: str,
+    modified: i64,
+    changed: i64,
+    len: u64,
+}
+
+struct Build {
+    child: std.sys.IoChild,
+    output: str,
+    started: u64,
+}
+
+/// A candidate that reads the state of the station.
+struct Check {
+    child: std.sys.IoChild,
+    // It writes the state here once it accepted it.
+    copy: i32,
+    input: str,
+    sent: u64,
+    reply: std.bytes.Bytes,
+    started: u64,
+}
+
+/// What became of a version, for the session log.
+pub struct Report {
+    pub stage: str,
+    pub version: u64,
+    pub text: str,
+}
+
+pub struct Watcher {
+    root: str,
+    compiler: str,
+    scratch: str,
+    stamps: Vec<FileStamp>,
+    scanned: u64,
+    due: Option<u64>,
+    build: Option<Build>,
+    check: Option<Check>,
+    checks: u64,
+    candidate: Option<str>,
+    ready: bool,
+    // The build that runs now; None for the program that the operator started.
+    running: Option<str>,
+    revision: u64,
+    pub status: str,
+    // Not saved: the host takes them before it saves the watcher.
+    reports: Vec<Report>,
+}
+
+/// What the next version needs to go on watching.
+@derive(std.Json)
+pub struct SavedWatcher {
+    priv root: str,
+    priv compiler: str,
+    priv scratch: str,
+    priv stamps: Vec<FileStamp>,
+    priv running: Option<str>,
+    // The program that is replaced, if it came from here.
+    priv previous: Option<str>,
+    priv revision: u64,
+}
+
+/// Whether `root` is a checkout of this project, the only one to rebuild.
+pub fn is_own_source(root: str) -> bool needs { std.sys.Fs } {
+    let package = std.sys.Fs.read_text(std.path.join(root, "package.blood")) ?? ""
+    for line in package.lines() {
+        // The package's own name comes before any dependency's.
+        if line.trim().starts_with("name:") { return line.contains("\"bus_station\"") }
+    }
+    false
+}
+
+pub fn Watcher.new(root: str, compiler: str) -> Watcher needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let project = std.sys.Fs.resolve(root)?
+    let files = scan(project)?
+    let now = std.sys.Clock.now()
+    let dir = std.test.TempDir.with_prefix("bus-station-build")?
+    let scratch = std.test.TempDir.keep(move dir)
+    Watcher {
+        root: move project, compiler: compiler.clone(), scratch: move scratch,
+        stamps: move files, scanned: now, due: .Some(now), build: .None, check: .None, checks: 0,
+        candidate: .None, ready: false, running: .None, revision: 0, status: "Building the station", reports: [],
+    }
+}
+
+priv fn Watcher.report(mut watcher: Watcher, stage: str, text: str) {
+    watcher.reports.push(Report { stage: stage.clone(), version: watcher.revision, text: text.clone() })
+}
+
+/// The reports since the last call.
+pub fn Watcher.take_reports(mut watcher: Watcher) -> Vec<Report> { std.mem.take(mut watcher.reports) }
+
+priv fn collect(root: str, depth: u64, mut entries: u64, mut found: Vec<FileStamp>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth >= 12 {
+        return
+    }
+    let listing = std.sys.Fs.list(root)?
+    for entry in listing {
+        if entries >= 4096 {
+            fail std.sys.io(.Invalid, root)
+        }
+        entries += 1
+        if entry.hidden || entry.name.starts_with(".") {
+            continue
+        }
+        let path = std.path.join(root, entry.name)
+        if entry.kind is .Dir {
+            if entry.name != "target" && entry.name != "build" && entry.name != "node_modules" {
+                collect(path, depth + 1, mut entries, mut found)?
+            }
+        } else if entry.kind is .File {
+            if entry.name.ends_with(".blood") || entry.name == "package.lock" {
+                let stat = std.sys.Fs.stat(path)?
+                found.push(FileStamp { path: move path, modified: stat.modified.ns, changed: stat.changed.ns, len: stat.len })
+            }
+        }
+    }
+}
+
+priv fn scan(root: str) -> Vec<FileStamp> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<FileStamp> = []
+    let count: u64 = 0
+    collect(root, 0, mut count, mut found)?
+    found.sort_by({ a, b => if a.path < b.path { .Less } else if a.path == b.path { .Equal } else { .Greater } })
+    found
+}
+
+priv fn changed(before: Vec<FileStamp>, after: Vec<FileStamp>) -> bool {
+    if before.len() != after.len() {
+        return true
+    }
+    for i in 0..before.len() {
+        let a = before[i]
+        let b = after[i]
+        if a.path != b.path || a.modified != b.modified || a.changed != b.changed || a.len != b.len {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scan_due(mut watcher: Watcher, now: u64) needs { std.sys.Fs } {
+    if now - watcher.scanned < SCAN_NS {
+        return
+    }
+    watcher.scanned = now
+    try {
+        let files = scan(watcher.root)?
+        if changed(watcher.stamps, files) {
+            watcher.stamps = move files
+            watcher.due = .Some(now + DEBOUNCE_NS)
+        }
+    } catch {
+        std.sys.IoError { path, .. } => { watcher.status = "Could not scan the station sources: $path" },
+    }
+}
+
+priv fn start_build(mut watcher: Watcher, now: u64) needs { bus_station.carried.Children } fails { std.sys.IoError } {
+    watcher.revision += 1
+    let revision = watcher.revision
+    let output = std.path.join(watcher.scratch, "station-$revision")
+    let log = std.path.join(watcher.scratch, "build.log")
+    let store = std.path.join(watcher.scratch, "compiler")
+    let cmd = std.sys.command(watcher.compiler)
+    cmd.cwd = watcher.root.clone()
+    cmd.args = ["--db", store, "--frozen", "build", "--dev", "-o", output.clone()]
+    let child = std.sys.spawn_io(cmd, .{
+        stdin: .Null, stdout: .File { path: log }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true,
+    })?
+    let previous = std.mem.replace(mut watcher.build, .Some(Build { child: move child, output: move output, started: now }))
+    abort_build(move previous)
+    watcher.status = "Building station $revision"
+    watcher.report("build_started", "Building station $revision")
+    watcher.due = .None
+}
+
+priv fn poll_build(mut watcher: Watcher, now: u64) needs { std.sys.Fs, bus_station.carried.Children } {
+    let .Some(build) = std.mem.take(mut watcher.build) else { return }
+    let outcome = try { build.child.try_wait()? } catch {
+        std.sys.IoError { .. } => {
+            build.child.abort()
+            std.sys.Fs.remove(build.output) ?? ()
+            watcher.status = "Could not poll the compiler"
+            watcher.report("build_failed", "Could not poll the compiler")
+            return
+        },
+    }
+    if outcome is .Some(exit) {
+        let _ = build.child.close_exit() ?? .Unknown
+        if exit is .Code { code: 0 } {
+            watcher.candidate = .Some(build.output.clone())
+            watcher.checks = 0
+            watcher.ready = false
+            watcher.status = "Checking station ${watcher.revision}"
+        } else {
+            let log = std.path.join(watcher.scratch, "build.log")
+            watcher.status = "Station build failed. See $log"
+            let errors = std.text.from_utf8_lossy(std.sys.Fs.read(log) ?? [])
+            let end = errors.floor_char_boundary(MAX_ERRORS)
+            let rest = if end < errors.len() { "\n(${errors.len() - end} more bytes)" } else { "" }
+            watcher.report("build_failed", "Station ${watcher.revision} was not built:\n${errors[0..end].trim()}$rest")
+            std.sys.Fs.remove(build.output) ?? ()
+        }
+    } else if now - build.started >= BUILD_NS {
+        build.child.abort()
+        std.sys.Fs.remove(build.output) ?? ()
+        watcher.status = "Station build timed out"
+        watcher.report("build_failed", "Station ${watcher.revision} was not built in time")
+    } else {
+        let previous = std.mem.replace(mut watcher.build, .Some(move build))
+        abort_build(move previous)
+    }
+}
+
+priv fn launch_check(executable: str, state: str) -> Check needs { std.sys.Clock, bus_station.carried.Children } fails { std.sys.IoError } {
+    let cmd = std.sys.command(executable)
+    cmd.args = [bus_station.CHECK_STATE.clone()]
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Pipe
+    let (child, copy) = bus_station.carried.spawn(cmd, move options, .Stderr)?
+    Check { child: move child, copy, input: state.clone(), sent: 0, reply: std.bytes.Bytes.new(), started: std.sys.Clock.now() }
+}
+
+priv enum Verdict { Running, Accepted, Slow, Refused { reason: str } }
+
+/// Move what the pipes take now, without waiting for the candidate to compute.
+priv fn pump(mut check: Check, now: u64) -> Verdict needs { std.sys.Process } {
+    if now - check.started >= CHECK_NS { return .Slow }
+    try {
+        let input: [u8] = check.input
+        while check.sent < check.input.len() {
+            check.sent += check.child.write_some(input[check.sent..input.len]) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => return .Running,
+                // It may have given its reason before it stopped reading.
+                std.sys.IoError { kind: .BrokenPipe, .. } => break,
+                err => fail err,
+            }
+        }
+        check.child.close_stdin()
+        loop {
+            let text = check.reply.to_str()?
+            if text.contains("\n") {
+                let line = text.split("\n")[0].clone()
+                return if line == READY { .Accepted } else { .Refused { reason: move line } }
+            }
+            let count = check.child.read_stdout_within(mut check.reply, 1_000_000) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => return .Running,
+                err => fail err,
+            }
+            if count == 0 || check.reply.len() > MAX_REPLY { return .Refused { reason: "it stopped while reading the state" } }
+        }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .Refused { reason: "its answer could not be read" },
+    }
+}
+
+priv fn stop_check(move check: Check) needs { bus_station.carried.Children } {
+    let Check { child, copy, .. } = check
+    std.sys.IoChild.abort(move child)
+    std.sys.close_raw(copy)
+}
+
+priv fn abort_check(move previous: Option<Check>) needs { bus_station.carried.Children } {
+    match move previous {
+        .Some(check) => stop_check(move check),
+        .None => (),
+    }
+}
+
+priv fn discard_candidate(mut watcher: Watcher) needs { std.sys.Fs, bus_station.carried.Children } {
+    abort_check(std.mem.take(mut watcher.check))
+    if std.mem.take(mut watcher.candidate) is .Some(path) { std.sys.Fs.remove(path) ?? () }
+    watcher.ready = false
+}
+
+/// The running version stays; say why the new one does not replace it.
+pub fn Watcher.refuse(mut watcher: Watcher, reason: str) needs { std.sys.Fs, bus_station.carried.Children } {
+    discard_candidate(mut watcher)
+    watcher.status = "Station ${watcher.revision} was not started: $reason"
+    watcher.report("refused", "Station ${watcher.revision} was not started: $reason")
+}
+
+priv fn poll_check(mut watcher: Watcher) needs { std.sys.Clock, std.sys.Fs, bus_station.carried.Children } {
+    let .Some(check) = std.mem.take(mut watcher.check) else { return }
+    match pump(mut check, std.sys.Clock.now()) {
+        .Running => {
+            abort_check(std.mem.replace(mut watcher.check, .Some(move check)))
+            return
+        },
+        .Accepted => {
+            watcher.ready = true
+            watcher.status = "Station ${watcher.revision} is ready"
+        },
+        .Slow if watcher.checks < CHECK_TRIES => {
+            watcher.status = "Station ${watcher.revision} was slow; checking it again"
+            watcher.report("slow", "Station ${watcher.revision} was slow to read the state; checking it again")
+        },
+        .Slow => watcher.refuse("it was too slow to read the state"),
+        .Refused { reason } => watcher.refuse(reason),
+    }
+    stop_check(move check)
+}
+
+/// Whether the host has to pass the state to `check`.
+pub fn Watcher.wants_check(watcher: Watcher) -> bool { watcher.candidate.is_some() && !watcher.ready && watcher.check.is_none() }
+
+/// Whether the candidate passed its check and waits for `prepare`. One with a
+/// newer source gives way to the next build, which only this version knows of.
+pub fn Watcher.is_ready(watcher: Watcher) -> bool { watcher.ready && watcher.due.is_none() }
+
+/// Show a candidate the state as it is now. The station goes on meanwhile.
+pub fn Watcher.check(mut watcher: Watcher, state: str) needs { std.sys.Clock, std.sys.Fs, bus_station.carried.Children } {
+    let .Some(path) = watcher.candidate.clone() else { return }
+    watcher.checks += 1
+    match try launch_check(path, state) {
+        .Ok(check) => abort_check(std.mem.replace(mut watcher.check, .Some(move check))),
+        .Err(_) => watcher.refuse("it cannot run"),
+    }
+}
+
+/// Have the candidate check the final state while the station stands still. It
+/// then keeps the state in memory for the program that replaces this one.
+pub fn Watcher.prepare(mut watcher: Watcher, state: str) -> Option<bus_station.carried.Child>
+    needs { std.sys.Clock, std.sys.Fs, bus_station.carried.Children } {
+    let .Some(path) = watcher.candidate.clone() else { return .None }
+    let check = launch_check(path, state) catch {
+        std.sys.IoError { .. } => {
+            watcher.refuse("it cannot run")
+            return .None
+        },
+    }
+    loop {
+        match pump(mut check, std.sys.Clock.now()) {
+            .Running => std.sys.Clock.sleep(std.time.millis(1)),
+            .Accepted => {
+                let Check { child, copy, .. } = check
+                return .Some(bus_station.carried.Child.of(move child, copy))
+            },
+            .Slow => {
+                stop_check(move check)
+                watcher.refuse("it was too slow to read the state")
+                return .None
+            },
+            .Refused { reason } => {
+                stop_check(move check)
+                watcher.refuse(reason)
+                return .None
+            },
+        }
+    }
+}
+
+/// The file of the candidate.
+pub fn Watcher.program(watcher: Watcher) -> str { watcher.candidate.clone() ?? "" }
+
+/// Advance the scan, the build and the check.
+pub fn Watcher.tick(mut watcher: Watcher) needs { std.sys.Clock, std.sys.Fs, bus_station.carried.Children } {
+    let now = std.sys.Clock.now()
+    scan_due(mut watcher, now)
+    poll_build(mut watcher, now)
+    poll_check(mut watcher)
+    if watcher.build.is_none() && watcher.due is .Some(due) && now >= due {
+        // A newer source replaces a candidate that still waits.
+        discard_candidate(mut watcher)
+        try {
+            start_build(mut watcher, now)?
+        } catch {
+            std.sys.IoError { .. } => {
+                watcher.status = "Could not start the compiler"
+                watcher.report("build_failed", "Could not start the compiler")
+                watcher.due = .None
+            },
+        }
+    }
+}
+
+priv fn abort_build(move previous: Option<Build>) needs { bus_station.carried.Children } {
+    let job = std.Option.get(move previous) catch { NotFound {} => return }
+    std.sys.IoChild.abort(move job.child)
+}
+
+/// The watcher as it is once the candidate has replaced this program.
+pub fn Watcher.save(watcher: Watcher) -> SavedWatcher {
+    SavedWatcher {
+        root: watcher.root.clone(), compiler: watcher.compiler.clone(), scratch: watcher.scratch.clone(),
+        stamps: watcher.stamps.clone(), running: watcher.candidate.clone(), previous: watcher.running.clone(), revision: watcher.revision,
+    }
+}
+
+pub fn SavedWatcher.restore(saved: SavedWatcher) -> Watcher needs { std.sys.Fs, std.sys.Clock } {
+    if saved.previous is .Some(path) { std.sys.Fs.remove(path) ?? () }
+    Watcher {
+        root: saved.root.clone(), compiler: saved.compiler.clone(), scratch: saved.scratch.clone(),
+        stamps: saved.stamps.clone(), scanned: std.sys.Clock.now(), due: .None, build: .None, check: .None, checks: 0,
+        candidate: .None, ready: false, running: saved.running.clone(), revision: saved.revision,
+        status: "Station ${saved.revision} active",
+        reports: [Report { stage: "active", version: saved.revision, text: "Station ${saved.revision} is active" }],
+    }
+}
+
+pub fn Watcher.close(move watcher: Watcher) needs { std.sys.Fs, bus_station.carried.Children } {
+    abort_check(move watcher.check)
+    abort_build(move watcher.build)
+    std.sys.Fs.remove_tree(watcher.scratch) ?? ()
+}

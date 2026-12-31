@@ -1,0 +1,78 @@
+/// The whole state of a station as data, for the next version of the program
+/// under `--watch`. It never goes to a file, a client or an agent.
+namespace bus_station.store
+
+@derive(std.Json)
+priv struct Numbered<T> {
+    seq: u64
+    value: T
+}
+
+@derive(std.Json)
+pub struct SavedStation {
+    priv directory: Map<str, Agent>
+    priv history: Vec<Message>
+    priv requests: Map<str, u64>
+    priv cursors: Map<str, u64>
+    priv notices: Map<str, u64>
+    priv bays: Map<str, Lease>
+    priv responsibilities: Map<str, Responsibility>
+    priv routes: Map<str, Route>
+    priv declines: Map<str, Decline>
+    priv launches: Map<str, ManagedLaunch>
+    priv reviews: Vec<StoredReview>
+    priv amendments: Map<str, u64>
+    priv managed_receipts: Map<str, u64>
+    priv question_choices: Vec<Numbered<Vec<str>>>
+    priv forwarded_questions: Vec<ForwardedQuestion>
+    priv question_answers: Vec<Numbered<u64>>
+    priv followups: Vec<Numbered<str>>
+    priv archived_agents: Vec<str>
+    priv archived_tasks: Vec<str>
+    priv semantic_titles: Map<str, SemanticTitle>
+    priv references: Map<str, Vec<StoredReference>>
+}
+
+priv fn numbered<T: std.Clone>(map: Map<u64, T>) -> Vec<Numbered<T>> {
+    let rows: Vec<Numbered<T>> = []
+    for (seq, value) in map.entries() { rows.push(Numbered { seq, value: value.clone() }) }
+    rows
+}
+
+priv fn by_number<T: std.Clone>(rows: Vec<Numbered<T>>) -> Map<u64, T> {
+    let map: Map<u64, T> = Map.new()
+    for row in rows { map.insert(row.seq, row.value.clone()) }
+    map
+}
+
+priv fn names(rows: Vec<str>) -> Set<str> {
+    let set: Set<str> = Set.new()
+    for row in rows { set.insert(row.clone()) }
+    set
+}
+
+pub fn Station.save(s: Station) -> SavedStation {
+    SavedStation {
+        directory: s.directory.clone(), history: s.history.clone(), requests: s.requests.clone(),
+        cursors: s.cursors.clone(), notices: s.notices.clone(), bays: s.bays.clone(),
+        responsibilities: s.responsibilities.clone(), routes: s.routes.clone(), declines: s.declines.clone(),
+        launches: s.launches.clone(), reviews: s.reviews.clone(), amendments: s.amendments.clone(),
+        managed_receipts: s.managed_receipts.clone(), question_choices: numbered(s.question_choices),
+        forwarded_questions: s.forwarded_questions.clone(), question_answers: numbered(s.question_answers),
+        followups: numbered(s.followups), archived_agents: s.archived_agents.items(), archived_tasks: s.archived_tasks.items(),
+        semantic_titles: s.semantic_titles.clone(), references: s.references.clone(),
+    }
+}
+
+pub fn SavedStation.restore(s: SavedStation) -> Station {
+    Station {
+        directory: s.directory.clone(), history: s.history.clone(), requests: s.requests.clone(),
+        cursors: s.cursors.clone(), notices: s.notices.clone(), bays: s.bays.clone(),
+        responsibilities: s.responsibilities.clone(), routes: s.routes.clone(), declines: s.declines.clone(),
+        launches: s.launches.clone(), reviews: s.reviews.clone(), amendments: s.amendments.clone(),
+        managed_receipts: s.managed_receipts.clone(), question_choices: by_number(s.question_choices),
+        forwarded_questions: s.forwarded_questions.clone(), question_answers: by_number(s.question_answers),
+        followups: by_number(s.followups), archived_agents: names(s.archived_agents), archived_tasks: names(s.archived_tasks),
+        semantic_titles: s.semantic_titles.clone(), references: s.references.clone(),
+    }
+}

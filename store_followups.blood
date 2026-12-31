@@ -1,0 +1,124 @@
+namespace bus_station.store
+
+/// Count planned messages that are not in the history yet.
+priv fn new_posts(s: Station, planned: Vec<Message>) -> u64 {
+    let count: u64 = 0
+    for msg in planned {
+        if msg.seq > s.history.len() {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn followup_seqs(s: Station, task: str) -> Vec<u64> {
+    let seqs: Vec<u64> = []
+    for seq in s.followups.keys_view() {
+        if s.followups.lookup(seq) == .Some(task.clone()) {
+            seqs.push(seq)
+        }
+    }
+    seqs.sort()
+    seqs
+}
+
+priv fn plan_followup_delivery(s: Station, route: Route, source: Message, now: f64, offset: u64)
+    -> Message fails { Error } {
+    let owner = route.owner.clone() ?? ""
+    plan_post(s, route.dispatcher, pair(route.dispatcher, owner), "followup-${source.seq}-${route.assignment_seq}",
+        "TASK UPDATE | assignment=${route.assignment_seq}\n${source.body}", .Some(route.task_id.clone()), now, offset)?
+}
+
+/// Attach one operator message, possibly not stored yet, to an owned task.
+priv fn attach_followup(mut s: Station, dispatcher: str, source: Message, task: str, now: f64)
+    fails { Error } {
+    if source.sender != "You" || source.channel != pair("You", dispatcher) {
+        fail Error { message: "follow-up must come from the operator chat" }
+    }
+    if s.followups.lookup(source.seq) is .Some(previous) {
+        if previous != task {
+            fail Error { message: "this message is already attached to another task" }
+        }
+        return
+    }
+    if is_attached_source(s, source.seq) {
+        fail Error { message: "this message already belongs to an operator question answer" }
+    }
+    if already_delivered(s, dispatcher, source.seq) {
+        fail Error { message: "this message was already delivered as an operator reply or Global Chat post" }
+    }
+    let .Some(route) = s.routes.lookup(task) else {
+        fail Error { message: "task not found for this Dispatcher" }
+    }
+    if route.dispatcher != dispatcher {
+        fail Error { message: "task not found for this Dispatcher" }
+    }
+    if !active(route) && route.status != .Done {
+        fail Error { message: "task has no current owner; wait until its reroute settles" }
+    }
+    if removed_from_archive(s, route.owner ?? "") {
+        fail Error { message: "the task owner was removed from the archive" }
+    }
+    if route.original_seq == source.seq {
+        fail Error { message: "cannot attach a task to its own original message" }
+    }
+    if source.task_id is .Some(source_task) && source_task != task && s.routes.contains(source_task) {
+        fail Error { message: "the message is already assigned as a new task" }
+    }
+    let posts: Vec<Message> = [source.clone()]
+    posts.push(plan_followup_delivery(s, route, source, now, new_posts(s, posts))?)
+    posts.push(plan_post(s, dispatcher, source.channel, "followup-notice-${source.seq}",
+        "Update queued for ${route.owner.clone() ?? ""} · ${task_label(s, route, .Some(source.clone()))?}",
+        .Some(task.clone()), now, new_posts(s, posts))?)
+    for msg in posts {
+        commit_post(mut s, msg)
+    }
+    s.followups.insert(source.seq, task.clone())
+    s.amendments.insert(task.clone(), std.num.max(recent_amendment(s, task), source.seq))
+    if route.status == .Done {
+        start_work(mut s, .Some(route.clone()))
+    }
+    let _ = s.archived_tasks.remove(task)
+}
+
+pub fn operator_followup(mut s: Station, id: str, task: str, request_id: str, body: str, now: f64)
+    -> Message fails { Error } {
+    operator_only(s, id)?
+    let source = plan_post(s, id, channel(s, id, .Some("DispatchDesk"))?, request_id, body,
+        .Some(task.clone()), now)?
+    attach_followup(mut s, "DispatchDesk", source, task, now)?
+    source
+}
+
+pub fn dispatch_operator_followup(mut s: Station, dispatcher: str, source_seq: u64, task: str, now: f64)
+    fails { Error } {
+    check_role(s, dispatcher, "dispatcher", "only Dispatcher can route an operator update")?
+    attach_followup(mut s, dispatcher, message_at(s, source_seq)?, task, now)?
+}
+
+/// A plain status report may answer an update sent to the current owner.
+pub fn follows_operator_update(s: Station, dispatcher: str, reply: Message) -> bool {
+    let .Some(task) = reply.task_id else { return false }
+    let .Some(route) = s.routes.lookup(task) else { return false }
+    if route.dispatcher != dispatcher || !owns_root_task_context(s, reply.sender, task) ||
+        reply.channel != pair(dispatcher, reply.sender) {
+        return false
+    }
+    let latest: u64 = 0
+    for source in followup_seqs(s, task) {
+        if s.requests.lookup("$dispatcher:followup-$source-${route.assignment_seq}") is .Some(index) {
+            let seq = s.history[index].seq
+            if seq < reply.seq { latest = std.num.max(latest, seq) }
+        }
+    }
+    if latest == 0 { return false }
+    // A newer explicit status request still requires its correlated answer.
+    for index in latest..(reply.seq - 1) {
+        let row = s.history[index]
+        if row.sender == dispatcher && row.channel == reply.channel && row.task_id == reply.task_id &&
+            row.request_id.starts_with("task-status-") {
+            return false
+        }
+    }
+    true
+}

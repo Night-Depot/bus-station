@@ -1,0 +1,92 @@
+/// Markdown of a review preview. Only markup is left out: whatever the operator
+/// approves stays readable, also the label of a code block.
+namespace bus_station.dashboard
+
+/// Level and text of a heading.
+priv fn markdown_heading(line: str) -> Option<(u64, str)> {
+    let level = std.text.skip_bytes(line, 0, { c => c == '#' })
+    if level == 0 || level > 6 || level == line.len() || line.byte(level) != ' ' { return .None }
+    let text = line[level..line.len()].trim()
+    if text.is_empty() { return .None }
+    .Some((level, text.clone()))
+}
+
+/// Whether two plain asterisks stand at `at`.
+priv fn stars(all: Vec<Cell>, at: u64) -> bool {
+    at + 1 < all.len() && all[at].text == "*" && all[at + 1].text == "*" && all[at].tone.is_none() && all[at + 1].tone.is_none()
+}
+
+/// Turn `**text**` into strong text. Unpaired asterisks stay as written.
+priv fn emphasized(all: Vec<Cell>) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let free = at == 0 || blank(all[at - 1]) || "([\"'".contains(all[at - 1].text)
+        if free && stars(all, at) && at + 2 < all.len() && !blank(all[at + 2]) {
+            let end = at + 3
+            while end < all.len() && (!stars(all, end) || blank(all[end - 1])) { end += 1 }
+            if end < all.len() {
+                for i in at + 2..end {
+                    let cell = all[i].clone()
+                    if cell.tone.is_none() { cell.tone = .Some(.Strong) }
+                    out.push(cell)
+                }
+                at = end + 2
+                continue
+            }
+        }
+        out.push(all[at].clone())
+        at += 1
+    }
+    out
+}
+
+/// The tone of line `at` in a diff. Its first character still says the same.
+priv fn diff_tone(lines: Vec<str>, at: u64) -> Option<Tone> {
+    let line = lines[at]
+    let old_file = line.starts_with("--- ") && at + 1 < lines.len() && lines[at + 1].starts_with("+++ ")
+    let new_file = line.starts_with("+++ ") && at > 0 && lines[at - 1].starts_with("--- ")
+    if old_file || new_file || line.starts_with("diff ") || line.starts_with("index ") { return .Some(.Grey) }
+    if line.starts_with("@@") { return .Some(.Cyan) }
+    if line.starts_with("+") { return .Some(.Green) }
+    if line.starts_with("-") { return .Some(.Red) }
+    .None
+}
+
+priv fn space(mut rows: Vec<Row>) {
+    if rows.len() > 0 && !rows[rows.len() - 1].text.is_empty() { rows.push(Row { text: "" }) }
+}
+
+pub fn review_rows(text: str, width: u64) -> Vec<Row> {
+    let lines: Vec<str> = []
+    for line in text.split("\n") { lines.push(uncarriage(line)) }
+    let rows: Vec<Row> = []
+    let at: u64 = 0
+    while at < lines.len() {
+        if fence(lines[at]) is .Some(mark) && opens(mark) {
+            space(mut rows)
+            if !mark.info.is_empty() { rows.append_move(code(mark.info, width, .Some(.Grey))) }
+            let diff = mark.info == "diff" || mark.info == "patch" || mark.info.starts_with("diff ") || mark.info.starts_with("patch ")
+            at += 1
+            // A block without an end, as in a shortened preview, takes the rest.
+            while at < lines.len() && !closes(mark, lines[at]) {
+                rows.append_move(code(lines[at], width, if diff { diff_tone(lines, at) } else { .Some(.Code) }))
+                at += 1
+            }
+            at += 1
+            if at < lines.len() && !lines[at].trim().is_empty() { rows.push(Row { text: "" }) }
+            continue
+        }
+        if markdown_heading(lines[at]) is .Some((level, title)) {
+            space(mut rows)
+            let tone: Tone = if level <= 2 { .Cyan } else { .Strong }
+            let all = emphasized(inline_cells(full(title), .None))
+            for i in 0..all.len() { all[i].tone = .Some(tone) }
+            rows.append_move(flow(all, 0, width))
+        } else {
+            rows.append_move(flow(emphasized(inline_cells(full(lines[at]), .None)), hanging_indent(lines[at]), width))
+        }
+        at += 1
+    }
+    rows
+}

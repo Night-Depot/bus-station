@@ -1,0 +1,28 @@
+namespace bus_station.protocol
+
+/// Image bytes are kept beside their operator message, outside message history.
+pub fn StationApp.operator_submit_image(mut app: StationApp, text: str, task: Option<str>, images: Vec<str>, now: f64)
+    fails { bus_station.store.Error } {
+    if images.is_empty() || images.len() > 5 { refuse("Attach between one and five images")? }
+    let count = images.len()
+    for stored in app.images.values_view() { count += stored.len() }
+    if count > 32 { refuse("This station has reached its 32-image limit")? }
+    let markers = bus_station.dashboard.image_markers(images.len())
+    let body = if text.trim().is_empty() { markers.clone() } else { "$text\n$markers" }
+    let msg = if task is .Some(id) { app.operator_followup(id, body, now)? } else { app.operator_submit(body, now)? }
+    app.images.insert("${msg.seq}", images.clone())
+}
+
+/// Only model turns selected by the host receive the attachment. The MCP and
+/// public projections continue to see only the ordinary message text.
+priv fn turn_image(app: StationApp, agent: str, role: str, msg: bus_station.store.Message) -> Vec<str> {
+    let source = if role == "dispatcher" && msg.sender == "You" {
+        msg.seq
+    } else if role == "dispatcher" {
+        let returned = bus_station.store.returned_task(app.station, agent, msg.seq) ?? .None
+        if returned is .Some(event) { event.original.seq } else { 0 }
+    } else {
+        bus_station.store.image_source(app.station, agent, role, msg)
+    }
+    app.images.lookup("$source") ?? []
+}

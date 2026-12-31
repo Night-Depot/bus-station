@@ -1,0 +1,49 @@
+namespace bus_station.protocol
+
+priv fn git(folder: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", folder.clone(), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "only uncommitted files are reported, also in a worktree inside the project" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("completion")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let files: Vec<str> = ["a.txt", ".trees/one/a.txt", "gone/b.txt"]
+        assert uncommitted_files(root, files).is_empty()
+        git(root, ["init", "-q"])?
+        std.sys.write_text("$root/.gitignore", ".trees/\n")?
+        std.sys.write_text("$root/a.txt", "1")?
+        git(root, ["add", "-A"])?
+        git(root, ["commit", "-qm", "one"])?
+        git(root, ["worktree", "add", "-q", ".trees/one", "-b", "one"])?
+        std.sys.write_text("$root/other.txt", "of somebody else")?
+        assert uncommitted_files(root, files).is_empty()
+        std.sys.write_text("$root/.trees/one/a.txt", "2")?
+        assert uncommitted_files(root, files) == ["a.txt"]
+        assert uncommitted_files(root, ["a.txt"]).is_empty()
+        assert uncommitted_files(root, ["other.txt"]) == ["other.txt"]
+    }
+}
+
+priv fn checked(app: StationApp, card: bus_station.store.OperatorTask, body: str) -> Vec<str> {
+    bus_station.store.files_before_completion(app.station, card.owner, DISPATCHER, .Some(card.id.clone()), body)
+}
+
+test "only DONE for an open root task of a managed agent is checked" {
+    let now = 1000.0
+    let app = managed_app(now)?
+    let _ = say(mut app, "Fix the bell", "{\"action\":\"new\",\"role\":\"orchestrator\"}", now)?
+    let card = bus_station.store.dispatcher_task_cards(app.station, DISPATCHER)?[0].clone()
+    assert checked(app, card, "DONE | built").is_empty()
+    let leases = bus_station.store.reserve_many(mut app.station, card.owner, ["bell.txt"], 60, now)?
+    let lock = bus_station.store.Lock { path: "bell.txt", generation: leases[0].generation }
+    let _ = bus_station.store.release_many(mut app.station, card.owner, [lock], now)?
+    assert checked(app, card, "DONE | built") == ["bell.txt"]
+    assert checked(app, card, "RESULT | built").is_empty() && checked(app, card, "DONE | uncommitted: the operator asked | built").is_empty()
+    let _ = send(mut app, card.owner, "done", "DONE | built", .Some(card.id.clone()))?
+    assert checked(app, card, "DONE | built").is_empty()
+}

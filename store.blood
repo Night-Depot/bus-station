@@ -1,0 +1,832 @@
+namespace bus_station.store
+
+pub struct Error {
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct Message {
+    pub seq: u64
+    pub channel: str
+    pub sender: str
+    pub request_id: str
+    pub body: str
+    pub created: f64
+    pub task_id: Option<str>
+}
+
+@derive(std.Json)
+pub struct ReadPage {
+    pub cursor: u64
+    pub next_cursor: u64
+    pub messages: Vec<Message>
+}
+
+@derive(std.Json)
+pub struct Search {
+    pub query: Option<str> = .None
+    pub sender: Option<str> = .None
+    pub peer: Option<str> = .None
+    pub task_id: Option<str> = .None
+    pub before_seq: Option<u64> = .None
+    pub limit: u64 = 25
+}
+
+@derive(std.Json)
+pub struct SearchPage {
+    pub messages: Vec<Message>
+    pub next_before_seq: Option<u64>
+}
+
+@derive(std.Json)
+pub struct Event {
+    pub seq: u64
+    pub sender: str
+    pub peer: Option<str>
+}
+
+@derive(std.Json)
+pub struct NoticeMessage {
+    pub seq: u64
+    pub sender: str
+}
+
+@derive(std.Json)
+pub struct Notice {
+    pub peer: Option<str>
+    pub ack: u64
+    pub messages: Vec<NoticeMessage>
+}
+
+@derive(std.Json)
+pub struct Lease {
+    pub path: str
+    pub owner: str
+    pub generation: u64
+    pub expires: f64
+}
+
+@derive(std.Json)
+pub struct Lock {
+    pub path: str
+    pub generation: u64
+}
+
+@derive(std.Json)
+pub struct Presence {
+    pub id: str
+    pub role: str
+    pub last_heartbeat: f64
+    pub last_activity: f64
+    pub online: bool
+    pub active: bool
+}
+
+@derive(std.Json)
+priv struct Agent {
+    role: str
+    heartbeat: f64
+    activity: f64
+}
+
+// A transport owns one Station. Mutating operations take an exclusive borrow
+// and complete synchronously, so readers never observe a partial batch.
+pub struct Station {
+    priv directory: Map<str, Agent>
+    priv history: Vec<Message>
+    priv requests: Map<str, u64>
+    priv cursors: Map<str, u64>
+    priv notices: Map<str, u64>
+    priv bays: Map<str, Lease>
+    priv responsibilities: Map<str, Responsibility>
+    priv routes: Map<str, Route>
+    priv declines: Map<str, Decline>
+    priv launches: Map<str, ManagedLaunch>
+    priv reviews: Vec<StoredReview>
+    priv amendments: Map<str, u64>
+    priv managed_receipts: Map<str, u64>
+    priv question_choices: Map<u64, Vec<str>>
+    priv forwarded_questions: Vec<ForwardedQuestion>
+    priv question_answers: Map<u64, u64>
+    priv followups: Map<u64, str>
+    priv archived_agents: Set<str>
+    priv archived_tasks: Set<str>
+    priv semantic_titles: Map<str, SemanticTitle>
+    priv references: Map<str, Vec<StoredReference>>
+}
+
+pub fn Station.new() -> Station {
+    Station {
+        directory: Map.new(),
+        history: [],
+        requests: Map.new(),
+        cursors: Map.new(),
+        notices: Map.new(),
+        bays: Map.new(),
+        responsibilities: Map.new(),
+        routes: Map.new(),
+        declines: Map.new(),
+        launches: Map.new(),
+        reviews: [],
+        amendments: Map.new(),
+        managed_receipts: Map.new(),
+        question_choices: Map.new(),
+        forwarded_questions: [],
+        question_answers: Map.new(),
+        followups: Map.new(),
+        archived_agents: Set.new(),
+        archived_tasks: Set.new(),
+        semantic_titles: Map.new(),
+        references: Map.new(),
+    }
+}
+
+pub fn valid_identity(id: str) -> bool {
+    if id.is_empty() || id.len() > 80 || !std.text.is_ascii_alnum(id.byte(0)) {
+        return false
+    }
+    for i in 1..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_role(role: str) -> bool {
+    role == "worker" || role == "orchestrator" || role == "manager" ||
+        role == "dispatcher" || role == "operator"
+}
+
+priv fn is_control(c: std.text.Char) -> bool {
+    c < 32 || (c >= 127 && c <= 159)
+}
+
+priv fn has_control(s: str) -> bool {
+    for c in s.chars() {
+        if is_control(c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_task_id(task_id: Option<str>) fails { Error } {
+    if task_id is .Some(task) {
+        if task.is_empty() || task.len() > 128 || task.trim() != task || has_control(task) {
+            fail Error { message: "invalid task ID" }
+        }
+    }
+}
+
+priv fn agent(s: Station, id: str) -> Agent fails { Error } {
+    let .Some(row) = s.directory.lookup(id) else {
+        fail Error { message: "identity not registered in this station" }
+    }
+    row
+}
+
+pub fn registered(s: Station, id: str, role: str) -> bool {
+    if s.directory.lookup(id) is .Some(row) {
+        return row.role == role
+    }
+    false
+}
+
+pub fn register(mut s: Station, id: str, role: str, now: f64) fails { Error } {
+    if !valid_identity(id) {
+        fail Error { message: "invalid identity or request ID" }
+    }
+    if !valid_role(role) {
+        fail Error { message: "invalid role" }
+    }
+    if s.directory.lookup(id) is .Some(row) {
+        if row.role != role {
+            fail Error { message: "identity already registered with a different role" }
+        }
+    }
+    s.directory.insert(id.clone(), Agent { role: role.clone(), heartbeat: now, activity: now })
+}
+
+pub fn touch(mut s: Station, id: str, activity: bool, now: f64) fails { Error } {
+    let row = agent(s, id)?
+    row.heartbeat = now
+    if activity {
+        row.activity = now
+    }
+    s.directory.insert(id.clone(), move row)
+}
+
+priv fn presence(row: Agent, id: str, now: f64) -> Presence {
+    let online = now >= row.heartbeat && now - row.heartbeat <= 20.0
+    Presence {
+        id: id.clone(),
+        role: row.role.clone(),
+        last_heartbeat: row.heartbeat,
+        last_activity: row.activity,
+        online,
+        active: online && now >= row.activity && now - row.activity <= 60.0,
+    }
+}
+
+pub fn heartbeat(mut s: Station, id: str, now: f64) -> Presence fails { Error } {
+    touch(mut s, id, true, now)?
+    presence(agent(s, id)?, id, now)
+}
+
+pub fn agents(s: Station, now: f64) -> Vec<Presence> {
+    let ids = s.directory.keys()
+    ids.sort()
+    let rows: Vec<Presence> = []
+    for id in ids {
+        if s.directory.lookup(id) is .Some(row) {
+            rows.push(presence(row, id, now))
+        }
+    }
+    rows
+}
+
+priv fn pair(a: str, b: str) -> str {
+    if std.text.cmp(a, b) == .Less {
+        "private:$a:$b"
+    } else {
+        "private:$b:$a"
+    }
+}
+
+priv fn private_allowed(s: Station, left: str, right: str, a: str, b: str) -> bool {
+    if a == "operator" || b == "operator" {
+        return (a == "operator" && b == "dispatcher") || (b == "operator" && a == "dispatcher")
+    }
+    a == "dispatcher" || b == "dispatcher" || a == "manager" || b == "manager" ||
+        (a == "orchestrator" && b == "orchestrator") || owns_child(s, left, right) || owns_child(s, right, left)
+}
+
+priv fn channel(s: Station, id: str, peer: Option<str>) -> str fails { Error } {
+    let row = agent(s, id)?
+    let .Some(other) = peer else { return "global" }
+    if !valid_identity(other) {
+        fail Error { message: "invalid identity or request ID" }
+    }
+    if other == id {
+        fail Error { message: "private channel needs two different agents" }
+    }
+    let .Some(peer_row) = s.directory.lookup(other) else { fail Error { message: "peer is not registered" } }
+    if !private_allowed(s, id, other, row.role, peer_row.role) {
+        fail Error { message: "private channels are only between registered orchestrators, parent/child pairs, a manager and any agent, or a dispatcher" }
+    }
+    pair(id, other)
+}
+
+pub fn publish(mut s: Station, id: str, request_id: str, body: str,
+    peer: Option<str>, task_id: Option<str>, now: f64) -> Message fails { Error } {
+    let target = channel(s, id, peer)?
+    let posted = plan_post(s, id, target, request_id, body, task_id, now)?
+    if posted.seq <= s.history.len() {
+        return posted
+    }
+    if peer is .Some(other) && removed_from_archive(s, other) {
+        fail Error { message: "recipient was removed from the archive" }
+    }
+    check_open_turn(s, id)?
+    check_root_send(s, id, peer, task_id, body)?
+    let completion = plan_completion(s, id, peer, task_id, body)?
+    commit_post(mut s, posted)
+    record_owner_prs(mut s, posted, peer)
+    if completion is .Some(route) {
+        retire_pending_reviews(mut s, route.task_id)
+        s.routes.insert(route.task_id.clone(), route.clone())
+    }
+    posted
+}
+
+priv fn plan_post(s: Station, id: str, target: str, request_id: str, body: str,
+    task_id: Option<str>, now: f64, offset: u64 = 0) -> Message fails { Error } {
+    if !valid_identity(request_id) {
+        fail Error { message: "invalid identity or request ID" }
+    }
+    validate_task_id(task_id)?
+    if body.trim().is_empty() || body.len() > 65536 {
+        fail Error { message: "message must contain 1–65536 UTF-8 bytes" }
+    }
+    if s.requests.lookup("$id:$request_id") is .Some(index) {
+        let old = s.history[index]
+        if old.channel != target || old.body != body || old.task_id != task_id {
+            fail Error { message: "request ID reused with different content" }
+        }
+        return old.clone()
+    }
+    Message {
+        seq: s.history.len() + 1 + offset,
+        channel: target.clone(),
+        sender: id.clone(),
+        request_id: request_id.clone(),
+        body: body.clone(),
+        created: now,
+        task_id: task_id.clone(),
+    }
+}
+
+priv fn commit_post(mut s: Station, msg: Message) {
+    if msg.seq > s.history.len() {
+        let key = "${msg.sender}:${msg.request_id}"
+        s.requests.insert(move key, msg.seq - 1)
+        s.history.push(msg.clone())
+    }
+}
+
+/// An archived agent reads only its private channels until it returns.
+priv fn check_global_reader(s: Station, id: str, peer: Option<str>) fails { Error } {
+    if peer.is_none() && s.archived_agents.contains(id) {
+        fail Error { message: "an archived agent reads only private channels" }
+    }
+}
+
+pub fn read(s: Station, id: str, peer: Option<str>, limit: u64) -> ReadPage fails { Error } {
+    if limit < 1 || limit > 500 {
+        fail Error { message: "limit must be 1–500" }
+    }
+    let target = channel(s, id, peer)?
+    check_global_reader(s, id, peer)?
+    let cursor = s.cursors.lookup("$id:$target") ?? 0
+    let next_cursor = cursor
+    let messages: Vec<Message> = []
+    for index in cursor..s.history.len() {
+        let row = s.history[index]
+        if row.channel == target {
+            next_cursor = row.seq
+            messages.push(row.clone())
+            if messages.len() == limit {
+                break
+            }
+        }
+    }
+    ReadPage { cursor, next_cursor, messages: move messages }
+}
+
+pub fn ack(mut s: Station, id: str, seq: u64, peer: Option<str>) -> u64 fails { Error } {
+    let target = channel(s, id, peer)?
+    if seq != 0 {
+        if seq > s.history.len() || s.history[seq - 1].channel != target {
+            fail Error { message: "cursor is not a message in this channel" }
+        }
+    }
+    let key = "$id:$target"
+    let cursor = std.num.max(s.cursors.lookup(key) ?? 0, seq)
+    s.cursors.insert(move key, cursor)
+    cursor
+}
+
+pub fn search(s: Station, id: str, options: Search) -> SearchPage fails { Error } {
+    if options.limit < 1 || options.limit > 100 {
+        fail Error { message: "search limit must be 1–100" }
+    }
+    let before = options.before_seq ?? (s.history.len() + 1)
+    if before == 0 {
+        fail Error { message: "before_seq must be positive" }
+    }
+    let query = options.query.clone() ?? ""
+    if query.len() > 4096 {
+        fail Error { message: "search query must be at most 4096 UTF-8 bytes" }
+    }
+    if options.sender is .Some(sender) && !valid_identity(sender) {
+        fail Error { message: "invalid identity or request ID" }
+    }
+    validate_task_id(options.task_id)?
+    let target = channel(s, id, options.peer)?
+    check_global_reader(s, id, options.peer)?
+    let needle = std.text.lower(bus_station.store_unicode.nfc(query))
+    let index = std.num.min(before - 1, s.history.len())
+    let messages: Vec<Message> = []
+    while index > 0 {
+        index -= 1
+        let row = s.history[index]
+        if row.channel != target {
+            continue
+        }
+        if options.sender is .Some(sender) && row.sender != sender {
+            continue
+        }
+        if options.task_id.is_some() && row.task_id != options.task_id {
+            continue
+        }
+        if !needle.is_empty() && !std.text.lower(bus_station.store_unicode.nfc(row.body)).contains(needle) {
+            continue
+        }
+        if messages.len() == options.limit {
+            let seq = messages[messages.len() - 1].seq
+            return SearchPage { messages: move messages, next_before_seq: .Some(seq) }
+        }
+        messages.push(row.clone())
+    }
+    SearchPage { messages: move messages, next_before_seq: .None }
+}
+
+// Polling updates transport presence only. Event bodies remain in the channel
+// history and require an explicit, authorized read.
+pub fn pending_events(mut s: Station, id: str, now: f64) -> Vec<Event> fails { Error } {
+    touch(mut s, id, false, now)?
+    let role = agent(s, id)?.role
+    let events: Vec<Event> = []
+    for row in s.history {
+        if row.sender == id {
+            continue
+        }
+        let peer: Option<str> = if row.channel == "global" {
+            if s.archived_agents.contains(id) { continue }
+            .None
+        } else {
+            if row.channel != pair(row.sender, id) {
+                continue
+            }
+            let other = agent(s, row.sender)?
+            if !private_allowed(s, id, row.sender, role, other.role) {
+                continue
+            }
+            .Some(row.sender.clone())
+        }
+        let cursor = s.cursors.lookup("$id:${row.channel}") ?? 0
+        if row.seq > cursor {
+            events.push(Event { seq: row.seq, sender: row.sender.clone(), peer: move peer })
+            if events.len() == 100 {
+                break
+            }
+        }
+    }
+    events
+}
+
+pub fn hook_notice(mut s: Station, id: str, session: str, peer: Option<str>,
+    replay: bool) -> Notice fails { Error } {
+    if session.is_empty() || session.len() > 256 || has_control(session) {
+        fail Error { message: "invalid hook session identity" }
+    }
+    let target = channel(s, id, peer)?
+    let ack_seq = s.cursors.lookup("$id:$target") ?? 0
+    if peer.is_none() && s.archived_agents.contains(id) { return Notice { ack: ack_seq, peer: .None, messages: [] } }
+    let notice_key = "$id:$target:$session"
+    let old = s.notices.lookup(notice_key) ?? 0
+    let after = if replay { ack_seq } else { std.num.max(ack_seq, old) }
+    let latest = after
+    let messages: Vec<NoticeMessage> = []
+    for index in after..s.history.len() {
+        let row = s.history[index]
+        if row.channel == target && row.sender != id {
+            latest = row.seq
+            messages.push(NoticeMessage { seq: row.seq, sender: row.sender.clone() })
+            if messages.len() == 5 {
+                break
+            }
+        }
+    }
+    if latest > after {
+        s.notices.insert(move notice_key, latest)
+    }
+    Notice { ack: ack_seq, peer: peer.clone(), messages: move messages }
+}
+
+priv fn dispatch_names() -> Vec<str> {
+    [
+        "Dispatcher", "Stationmaster", "RoutePlanner", "Controller", "Conductor",
+        "Scheduler", "Inspector", "Ticketmaster", "Coordinator", "TrafficControl",
+        "PlatformManager", "DepotManager", "Operations", "DutyManager", "TerminalChief",
+        "FleetManager", "DepartureClerk", "ArrivalClerk", "LinkManager", "Switchboard",
+        "RouteMaster", "GateAgent", "StationAgent", "ServiceManager", "TransitControl",
+        "DispatchOffice", "ControlRoom", "Timetable", "BookingOffice", "Roster",
+        "NetworkPlanner", "TrafficManager",
+    ]
+}
+
+priv fn services_names() -> Vec<str> {
+    [
+        "Express", "Shuttle", "NightBus", "Intercity", "LocalBus",
+        "Trolleybus", "DoubleDecker", "AirportLink", "Coach", "Minibus",
+        "RapidBus", "CityBus", "Feeder", "LoopBus", "Sleeper",
+        "Commuter", "Crosstown", "ParkRide", "SchoolBus", "RegionalBus",
+        "Sightseer", "Connector", "TerminalLink", "MetroBus", "ArticulatedBus",
+        "Circular", "DirectBus", "RailLink", "ResortBus", "LimitedStop",
+        "CrossBorder", "HolidayCoach",
+    ]
+}
+
+priv fn destinations_names() -> Vec<str> {
+    [
+        "Lviv", "Kyiv", "Odesa", "Dnipro", "Kharkiv",
+        "Uzhhorod", "IvanoFrankivsk", "Ternopil", "Rivne", "Lutsk",
+        "Burshtyn", "Krakow", "Warsaw", "Rzeszow", "Gdansk",
+        "Poznan", "Wroclaw", "Lublin", "Berlin", "Munich",
+        "Hamburg", "Leipzig", "Dresden", "Vienna", "Salzburg",
+        "Graz", "Innsbruck", "Prague", "Brno", "Bratislava",
+        "Budapest", "Debrecen", "Bucharest", "Cluj", "Sofia",
+        "Plovdiv", "Zagreb", "Split", "Ljubljana", "Maribor",
+        "Trieste", "Milan", "Turin", "Bologna", "Zurich",
+        "Basel", "Geneva", "Paris", "Lyon", "Nice",
+    ]
+}
+
+pub fn allocate_name(mut s: Station, role: str, now: f64) -> str fails { Error } {
+    let base: Vec<str> = match role {
+        "dispatcher" => ["DispatchDesk", "InformationDesk", "RouteDesk"],
+        "manager" => ["StationChief", "ServiceChief", "NetworkChief"],
+        "orchestrator" => dispatch_names(),
+        "worker" => services_names(),
+        "operator" => fail Error { message: "operator identity is reserved for the station" },
+        _ => fail Error { message: "invalid role" },
+    }
+    let directions = destinations_names()
+    let has_dispatcher = false
+    if role == "orchestrator" {
+        for id in s.directory.keys_view() {
+            if registered(s, id, "dispatcher") {
+                has_dispatcher = true
+                break
+            }
+        }
+    }
+    for name in base {
+        if !(has_dispatcher && name == "Dispatcher") && !s.directory.contains(name) {
+            register(mut s, name, role, now)?
+            return name.clone()
+        }
+    }
+    for city in directions {
+        for name in base {
+            if !(has_dispatcher && name == "Dispatcher") {
+                let qualified = "$city-$name"
+                if !s.directory.contains(qualified) {
+                    register(mut s, qualified, role, now)?
+                    return qualified
+                }
+            }
+        }
+    }
+    fail Error { message: "all generated names are in use; restart station or select an unused explicit identity" }
+}
+
+priv struct NormalPath {
+    key: str
+    display: str
+}
+
+priv struct StagedLease {
+    key: str
+    lease: Lease
+}
+
+priv fn path_key(path: str) -> NormalPath fails { Error } {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains("\0") {
+        fail Error { message: "expected relative POSIX path" }
+    }
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." || std.text.eq_ignore_ascii_case(part, ".git") {
+            fail Error { message: "path must be inside repository, outside .git" }
+        }
+        parts.push(part.clone())
+    }
+    if parts.is_empty() {
+        fail Error { message: "path must be inside repository, outside .git" }
+    }
+    let display = std.text.join(parts, "/")
+    let key = std.text.lower(bus_station.store_unicode.nfc(display))
+    NormalPath { key: move key, display: move display }
+}
+
+priv fn validate_batch_size(size: u64) fails { Error } {
+    if size == 0 {
+        fail Error { message: "file batch cannot be empty" }
+    }
+    if size > 100 {
+        fail Error { message: "file batch limit is 100" }
+    }
+}
+
+priv fn validate_ttl(ttl: u64) fails { Error } {
+    if ttl < 1 || ttl > 3600 {
+        fail Error { message: "ttl must be 1–3600 seconds" }
+    }
+}
+
+priv fn unique_path(mut keys: Set<str>, path: str) -> NormalPath fails { Error } {
+    let normalized = path_key(path)?
+    if !keys.insert(normalized.key.clone()) {
+        fail Error { message: "duplicate normalized path: ${normalized.display}" }
+    }
+    normalized
+}
+
+priv fn live(lease: Lease, now: f64) -> bool {
+    lease.expires > now
+}
+
+pub fn reserve_many(mut s: Station, id: str, paths: Vec<str>, ttl: u64, now: f64)
+    -> Vec<Lease> fails { Error } {
+    let _ = agent(s, id)?
+    validate_ttl(ttl)?
+    validate_batch_size(paths.len())?
+    let start = work_to_start(s, id)?
+    let keys: Set<str> = Set.new()
+    let staged: Vec<StagedLease> = []
+    let wanted: Vec<NormalPath> = []
+    for path in paths { wanted.push(unique_path(mut keys, path)?) }
+    for norm in wanted {
+        let generation: u64 = 1
+        if s.bays.lookup(norm.key) is .Some(old) {
+            if live(old, now) {
+                fail Error {
+                    message: "${norm.display} already reserved by ${old.owner} (generation ${old.generation})",
+                }
+            }
+            if old.generation == std.u64.MAX {
+                fail Error { message: "generation overflow" }
+            }
+            generation = old.generation + 1
+        }
+        staged.push(StagedLease {
+            key: norm.key.clone(),
+            lease: Lease {
+                path: norm.display.clone(),
+                owner: id.clone(),
+                generation,
+                expires: now + ttl.to_f64(),
+            },
+        })
+    }
+    start_work(mut s, start)
+    commit_leases(mut s, staged)
+}
+
+priv fn commit_leases(mut s: Station, staged: Vec<StagedLease>) -> Vec<Lease> {
+    let leases: Vec<Lease> = []
+    for entry in staged {
+        s.bays.insert(entry.key.clone(), entry.lease.clone())
+        leases.push(entry.lease.clone())
+    }
+    leases
+}
+
+priv fn find_live_lease(s: Station, id: str, key: str, generation: u64, now: f64)
+    -> Lease fails { Error } {
+    if generation == 0 {
+        fail Error { message: "invalid generation" }
+    }
+    if s.bays.lookup(key) is .Some(lease) {
+        if lease.owner == id && lease.generation == generation && live(lease, now) {
+            return lease
+        }
+    }
+    fail Error { message: "stale, expired or foreign reservation" }
+}
+
+priv fn validated_leases(s: Station, id: str, locks: Vec<Lock>, now: f64, expires: f64)
+    -> Vec<StagedLease> fails { Error } {
+    let _ = agent(s, id)?
+    validate_batch_size(locks.len())?
+    let keys: Set<str> = Set.new()
+    let staged: Vec<StagedLease> = []
+    for lock in locks {
+        let norm = unique_path(mut keys, lock.path)?
+        let lease = find_live_lease(s, id, norm.key, lock.generation, now)?
+        lease.expires = expires
+        staged.push(StagedLease { key: norm.key.clone(), lease: move lease })
+    }
+    staged
+}
+
+pub fn renew_many(mut s: Station, id: str, locks: Vec<Lock>, ttl: u64, now: f64)
+    -> Vec<Lease> fails { Error } {
+    validate_ttl(ttl)?
+    let staged = validated_leases(s, id, locks, now, now + ttl.to_f64())?
+    commit_leases(mut s, staged)
+}
+
+pub fn release_many(mut s: Station, id: str, locks: Vec<Lock>, now: f64) -> u64 fails { Error } {
+    // Keep generation tombstones. A clock going backwards cannot undo a release.
+    let staged = validated_leases(s, id, locks, now, 0.0)?
+    for entry in staged {
+        s.bays.insert(entry.key.clone(), entry.lease.clone())
+    }
+    locks.len()
+}
+
+pub fn reservations(s: Station, now: f64) -> Vec<Lease> {
+    let keys = s.bays.keys()
+    keys.sort()
+    let result: Vec<Lease> = []
+    for key in keys {
+        if s.bays.lookup(key) is .Some(lease) {
+            if live(lease, now) {
+                result.push(move lease)
+            }
+        }
+    }
+    result
+}
+
+@derive(std.Json)
+pub struct GlobalMessage {
+    pub seq: u64
+    pub sender: str
+    pub body: str
+    pub created: f64
+}
+
+/// The last four fields are filled for the foreground operator only. The
+/// public JSON leaves `managed` out.
+@derive(std.Json)
+pub struct SnapshotAgent {
+    pub id: str
+    pub role: str
+    pub last_heartbeat: f64
+    pub last_activity: f64
+    pub online: bool
+    pub active: bool
+    pub parent: Option<str>
+    pub responsibility: Option<str>
+    pub task_id: Option<str>
+    pub lifecycle: Option<str>
+    @std.Json(omit_empty: true)
+    pub managed: Option<bool> = .None
+}
+
+priv fn role_order(role: str) -> u64 {
+    match role {
+        "dispatcher" => 0,
+        "manager" => 1,
+        "orchestrator" => 2,
+        "worker" => 3,
+        _ => 4,
+    }
+}
+
+/// The operator roster leaves out archived agents. The public one keeps them
+/// and leaves out the operator and what each agent is working on.
+priv fn snapshot_agents(s: Station, now: f64, for_operator: bool) -> Vec<SnapshotAgent> {
+    let rows: Vec<SnapshotAgent> = []
+    for person in agents(s, now) {
+        if if for_operator { s.archived_agents.contains(person.id) } else { person.role == "operator" } {
+            continue
+        }
+        let row = SnapshotAgent {
+            id: person.id.clone(), role: person.role.clone(), last_heartbeat: person.last_heartbeat,
+            last_activity: person.last_activity, online: person.online, active: person.active,
+            parent: .None, responsibility: .None, task_id: .None, lifecycle: .None,
+            managed: if for_operator { .Some(false) } else { .None },
+        }
+        if s.responsibilities.lookup(person.id) is .Some(defined) {
+            row.parent = defined.parent.clone()
+            if for_operator {
+                row.responsibility = .Some(defined.scope.clone())
+                row.task_id = .Some(defined.task_id.clone())
+                row.lifecycle = .Some(defined.status.clone())
+                row.managed = .Some(defined.managed)
+            }
+        }
+        rows.push(move row)
+    }
+    rows.sort_by_key { row => role_order(row.role) }
+    rows
+}
+
+@derive(std.Json)
+pub struct PublicSnapshot {
+    pub captured_at: f64
+    pub agents: Vec<SnapshotAgent>
+    pub reservations: Vec<Lease>
+    pub global_messages: Vec<GlobalMessage>
+}
+
+pub fn public_snapshot(s: Station, now: f64, limit: u64) -> PublicSnapshot fails { Error } {
+    if limit < 1 || limit > 100 {
+        fail Error { message: "dashboard limit must be 1–100" }
+    }
+    let shown = collect_public(s, now, limit)
+    shown.agents = snapshot_agents(s, now, false)
+    shown
+}
+
+/// Everything but the agents, which the operator sees in more detail.
+priv fn collect_public(s: Station, now: f64, limit: u64) -> PublicSnapshot {
+    let global_messages: Vec<GlobalMessage> = []
+    let index = s.history.len()
+    while index > 0 && global_messages.len() < limit {
+        index -= 1
+        let row = s.history[index]
+        if row.channel == "global" {
+            global_messages.push(GlobalMessage {
+                seq: row.seq,
+                sender: row.sender.clone(),
+                body: row.body.clone(),
+                created: row.created,
+            })
+        }
+    }
+    let leases = reservations(s, now)
+    leases.sort_by_key { lease => (lease.expires, lease.path.clone()) }
+    PublicSnapshot { captured_at: now, agents: [], reservations: move leases,
+        global_messages: move global_messages }
+}

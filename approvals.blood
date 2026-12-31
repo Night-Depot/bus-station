@@ -1,0 +1,471 @@
+// Turn-local operator permission requests. The host serializes mutations;
+// no approval payload or decision becomes a station message or hook notice.
+namespace bus_station.approvals
+
+pub const SERVER: str = "operator_approval"
+pub const TOOL: str = "mcp__operator_approval__permission_prompt"
+pub const ANSWER_LIMIT_MS: u64 = 3600000
+/// The reference states this limit too, but its MCP library stops at 4 MiB.
+pub const MAX_PROMPT_BYTES: u64 = 16777216
+priv const CANCEL_MEMORY_MS: u64 = 10000
+priv const MAX_CANCEL_NOTICES: u64 = 64
+priv const MAX_CANCEL_ID_BYTES: u64 = 256
+
+@derive(Eq, std.Json)
+pub enum RpcId {
+    String(str)
+    Number(str)
+}
+
+pub fn rpc_id(value: std.json.Value) -> Option<RpcId> {
+    if value.as_str() is .Some(raw) {
+        return .Some(.String(raw.clone()))
+    }
+    if value.is_number() {
+        return .Some(.Number(value.encode()))
+    }
+    .None
+}
+
+pub struct Call {
+    pub rpc_id: Option<RpcId> = .None
+    pub tool_use_id: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Request {
+    pub id: u64
+    pub agent: str
+    pub task_id: Option<str>
+    pub tool: str
+    pub input: std.json.Value
+}
+
+@derive(Copy, Eq)
+pub enum Outcome {
+    Allowed
+    Declined
+    Expired
+    Closed
+    Refused
+}
+
+@derive(Copy)
+pub enum Submission {
+    Pending(u64)
+    Finished(Outcome)
+}
+
+pub enum Completion {
+    Waiting
+    Allowed(std.json.Value)
+    Denied(Outcome)
+}
+
+@derive(std.Json)
+priv struct Notice {
+    id: RpcId
+    at: u64
+}
+
+priv struct Turn {
+    agent: str
+    task_id: Option<str>
+    asked: Set<str>
+    cancellations: Vec<Notice>
+    waiting: u64
+    // Stays after the client of the request is gone.
+    has_asked: bool
+    paused_since: Option<u64>
+    paused_ms: u64
+}
+
+priv struct Waiting {
+    token: str
+    call: Call
+    request: Request
+    deadline: u64
+    outcome: Option<Outcome>
+}
+
+pub struct Ledger {
+    priv last_id: u64
+    priv turns: Map<str, Turn>
+    priv entries: Map<u64, Waiting>
+    priv answer_limit: u64
+}
+
+pub fn Ledger.new(answer_limit_ms: u64 = ANSWER_LIMIT_MS) -> Ledger {
+    Ledger { last_id: 0, turns: Map.new(), entries: Map.new(), answer_limit: answer_limit_ms }
+}
+
+priv fn elapsed(since: u64, now: u64) -> u64 {
+    if now < since { 0 } else { now - since }
+}
+
+priv fn clock_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// Only the live managed host opens a turn. Supply a fresh random UUID v4
+/// and keep it confined to the exact turn and its scoped MCP configuration.
+pub fn Ledger.open_turn(mut ledger: Ledger, token: str, agent: str, task_id: Option<str>) -> bool {
+    let .Some(uuid) = (try std.Uuid.parse(token)).ok() else { return false }
+    if uuid.version() != 4 || uuid.text() != token || agent.is_empty() || ledger.turns.contains(token) {
+        return false
+    }
+    ledger.turns.insert(token.clone(), Turn { agent: agent.clone(), task_id: task_id.clone(),
+        asked: Set.new(), cancellations: [], waiting: 0, has_asked: false, paused_since: .None, paused_ms: 0 })
+    true
+}
+
+pub fn Ledger.is_open(ledger: Ledger, token: str) -> bool {
+    ledger.turns.contains(token)
+}
+
+pub fn Ledger.close_turn(mut ledger: Ledger, token: str) {
+    let _ = ledger.turns.remove(token)
+    let ids: Vec<u64> = []
+    for entry in ledger.entries.values_view() {
+        if entry.token == token {
+            ids.push(entry.request.id)
+        }
+    }
+    for id in ids {
+        let _ = ledger.entries.remove(id)
+    }
+}
+
+priv fn update_wait_count(mut ledger: Ledger, entry: Waiting, now_ms: u64, withdrawing: bool) {
+    let .Some(turn) = ledger.turns.lookup(entry.token) else { return }
+    turn.waiting -= 1
+    if turn.waiting == 0 && turn.paused_since is .Some(since) {
+        turn.paused_ms = clock_add(turn.paused_ms, elapsed(since, now_ms))
+        turn.paused_since = .None
+    }
+    if withdrawing && entry.call.tool_use_id is .Some(id) {
+        let _ = turn.asked.remove(id)
+    }
+    ledger.turns.insert(entry.token.clone(), move turn)
+}
+
+priv fn resolve(mut ledger: Ledger, id: u64, outcome: Outcome, now_ms: u64) -> bool {
+    let .Some(entry) = ledger.entries.lookup(id) else { return false }
+    if entry.outcome.is_some() {
+        return false
+    }
+    update_wait_count(mut ledger, entry, now_ms, false)
+    entry.outcome = .Some(outcome)
+    ledger.entries.insert(id, move entry)
+    true
+}
+
+pub fn Ledger.expire(mut ledger: Ledger, now_ms: u64) {
+    let due: Vec<(u64, u64)> = []
+    for entry in ledger.entries.values_view() {
+        if entry.outcome.is_none() && entry.deadline <= now_ms {
+            due.push((entry.request.id, entry.deadline))
+        }
+    }
+    due.sort_by_key { item => item.1 }
+    for item in due {
+        let _ = resolve(mut ledger, item.0, .Expired, item.1)
+    }
+}
+
+priv fn is_blank(text: str) -> bool {
+    for ch in text.chars() {
+        if !std.text.is_whitespace(ch) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn normalize_call(call: Call) -> Call {
+    let tool_use_id: Option<str> = if call.tool_use_id is .Some(id) && !id.is_empty() {
+        .Some(id.clone())
+    } else {
+        .None
+    }
+    Call { rpc_id: call.rpc_id.clone(), tool_use_id: move tool_use_id }
+}
+
+pub fn Ledger.ask(mut ledger: Ledger, token: str, inbound: Call, tool: str, input: std.json.Value,
+    now_ms: u64) -> Submission {
+    ledger.expire(now_ms)
+    let .Some(turn) = ledger.turns.lookup(token) else { return .Finished(.Closed) }
+    let call = normalize_call(inbound)
+    if call.rpc_id is .Some(rpc) {
+        for notice in turn.cancellations {
+            if notice.id == rpc && elapsed(notice.at, now_ms) < CANCEL_MEMORY_MS {
+                return .Finished(.Closed)
+            }
+        }
+        for entry in ledger.entries.values_view() {
+            if entry.token == token && entry.outcome.is_none() && entry.call.rpc_id == call.rpc_id {
+                return .Finished(.Refused)
+            }
+        }
+    }
+    if is_blank(tool) || !input.is_object() || ledger.last_id == std.u64.MAX {
+        return .Finished(.Refused)
+    }
+    if call.tool_use_id is .Some(use_id) && !turn.asked.insert(use_id.clone()) {
+        return .Finished(.Refused)
+    }
+    turn.waiting += 1
+    turn.has_asked = true
+    if turn.paused_since.is_none() {
+        turn.paused_since = .Some(now_ms)
+    }
+    ledger.last_id += 1
+    let id = ledger.last_id
+    let request = Request { id, agent: turn.agent.clone(), task_id: turn.task_id.clone(),
+        tool: tool.clone(), input: input.clone() }
+    ledger.turns.insert(token.clone(), move turn)
+    ledger.entries.insert(id, Waiting { token: token.clone(), call: move call,
+        request: move request, deadline: clock_add(now_ms, ledger.answer_limit), outcome: .None })
+    .Pending(id)
+}
+
+/// Disconnect or cancellation closes the request without approval. A tool
+/// may ask again after withdrawal, subject to the short RPC cancellation memory.
+pub fn Ledger.withdraw(mut ledger: Ledger, token: str, id: u64, now_ms: u64) {
+    ledger.expire(now_ms)
+    let .Some(entry) = ledger.entries.lookup(id) else { return }
+    if entry.token == token {
+        if entry.outcome.is_none() {
+            update_wait_count(mut ledger, entry, now_ms, true)
+        }
+        let _ = ledger.entries.remove(id)
+    }
+}
+
+pub fn Ledger.cancel(mut ledger: Ledger, token: str, rpc: RpcId, now_ms: u64) {
+    ledger.expire(now_ms)
+    let .Some(turn) = ledger.turns.lookup(token) else { return }
+    let notices: Vec<Notice> = []
+    for row in turn.cancellations {
+        if row.id != rpc && elapsed(row.at, now_ms) < CANCEL_MEMORY_MS {
+            notices.push(row.clone())
+        }
+    }
+    let remember = match rpc {
+        .String(id) => id.len() <= MAX_CANCEL_ID_BYTES,
+        .Number(id) => id.len() <= MAX_CANCEL_ID_BYTES,
+    }
+    if remember {
+        if notices.len() >= MAX_CANCEL_NOTICES {
+            notices = notices.slice(1, notices.len())
+        }
+        notices.push(Notice { id: rpc.clone(), at: now_ms })
+    }
+    turn.cancellations = move notices
+    ledger.turns.insert(token.clone(), move turn)
+    let ids: Vec<u64> = []
+    for entry in ledger.entries.values_view() {
+        if entry.token == token && entry.outcome.is_none() &&
+            entry.call.rpc_id == .Some(rpc.clone()) {
+            ids.push(entry.request.id)
+        }
+    }
+    for id in ids {
+        ledger.withdraw(token, id, now_ms)
+    }
+}
+
+/// Only the foreground host has access to pending prompt contents.
+pub fn Ledger.pending(mut ledger: Ledger, now_ms: u64) -> Vec<Request> {
+    ledger.expire(now_ms)
+    let pending: Vec<Request> = []
+    for entry in ledger.entries.values_view() {
+        if entry.outcome.is_none() {
+            pending.push(entry.request.clone())
+        }
+    }
+    pending.sort_by_key { row => row.id }
+    pending
+}
+
+/// The prompts that wait now with their deadlines, without their contents.
+pub fn Ledger.waiting(ledger: Ledger) -> Vec<(u64, u64)> {
+    let rows: Vec<(u64, u64)> = []
+    for entry in ledger.entries.values_view() {
+        if entry.outcome.is_none() { rows.push((entry.request.id, entry.deadline)) }
+    }
+    rows
+}
+
+/// Whether this turn has asked the operator for a permission.
+pub fn Ledger.has_asked(ledger: Ledger, token: str) -> bool {
+    if ledger.turns.get_view(token) is .Some(turn) { turn.has_asked } else { false }
+}
+
+pub fn Ledger.request(ledger: Ledger, id: u64) -> Option<Request> {
+    let .Some(entry) = ledger.entries.get_view(id) else { return .None }
+    .Some(entry.request.clone())
+}
+
+/// Host-only decision: a closed or timed-out prompt cannot be approved.
+pub fn Ledger.decide(mut ledger: Ledger, id: u64, allow: bool, now_ms: u64) -> bool {
+    ledger.expire(now_ms)
+    resolve(mut ledger, id, if allow { .Allowed } else { .Declined }, now_ms)
+}
+
+/// A client sees only the result of its own request. The allowed response
+/// returns the same tool input that was inspected and consumes the result.
+pub fn Ledger.take_result(mut ledger: Ledger, token: str, id: u64, now_ms: u64) -> Completion {
+    ledger.expire(now_ms)
+    let .Some(entry) = ledger.entries.get_view(id) else { return .Denied(.Closed) }
+    if entry.token != token {
+        return .Denied(.Closed)
+    }
+    let .Some(outcome) = entry.outcome else { return .Waiting }
+    let .Some(entry) = ledger.entries.remove(id) else { return .Denied(.Closed) }
+    if outcome == .Allowed {
+        .Allowed(entry.request.input.clone())
+    } else {
+        .Denied(outcome)
+    }
+}
+
+/// Total time the turn spent with a request waiting. A card stops counting at
+/// its deadline even if no other call has expired it yet.
+pub fn Ledger.paused(ledger: Ledger, token: str, now_ms: u64) -> u64 {
+    let .Some(turn) = ledger.turns.get_view(token) else { return 0 }
+    let .Some(since) = turn.paused_since else { return turn.paused_ms }
+    let last: u64 = 0
+    for entry in ledger.entries.values_view() {
+        if entry.token == token && entry.outcome.is_none() {
+            last = std.num.max(last, entry.deadline)
+        }
+    }
+    clock_add(turn.paused_ms, elapsed(since, std.num.min(now_ms, last)))
+}
+
+priv fn denial(outcome: Outcome) -> str {
+    match outcome {
+        .Declined => "The operator declined this tool call. Do not retry it or work around it; continue without it or report the blocker.",
+        .Expired => "The operator did not answer in time, so this tool call was denied. Report the blocker.",
+        .Refused => "This approval request repeats an earlier tool call or names no tool, so it was denied without asking the operator.",
+        .Closed | .Allowed => "This approval request was closed without approval.",
+    }
+}
+
+/// Text of the prompt tool result, once there is one.
+pub fn Completion.reply(completion: Completion) -> Option<str> {
+    match completion {
+        .Waiting => .None,
+        .Allowed(input) => .Some("{\"behavior\":\"allow\",\"updatedInput\":${input.encode()}}"),
+        .Denied(outcome) => .Some("{\"behavior\":\"deny\",\"message\":${std.json.encode(denial(outcome))}}"),
+    }
+}
+
+/// The same for the permission hook of Codex, which cannot change the input.
+pub fn Completion.hook_reply(completion: Completion) -> Option<str> {
+    match completion {
+        .Waiting => .None,
+        .Allowed(_) => .Some("{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\"}}}"),
+        .Denied(outcome) => .Some(hook_denial(denial(outcome))),
+    }
+}
+
+pub fn hook_denial(message: str) -> str {
+    "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":${std.json.encode(message)}}}}"
+}
+
+/// Text for a terminal, with controls and invisible or reordering characters
+/// spelled out so that the operator sees what a request really contains.
+pub fn display_text(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        if ch == 10 {
+            out.push("\\n")
+        } else if ch == 13 {
+            out.push("\\r")
+        } else if ch == 9 {
+            out.push("\\t")
+        } else if std.text.is_term_hazard(ch) || ch == 0xAD || (ch >= 0x200B && ch <= 0x200D) ||
+            (ch >= 0x2060 && ch <= 0x2064) || ch == 0xFEFF || (ch >= 0xE0000 && ch <= 0xE007F) {
+            out.push("\\u{")
+            std.text.push_hex_u64(mut out, ch.to_u64(), 1)
+            out.push("}")
+        } else {
+            out.push_char(ch)
+        }
+    }
+    out
+}
+
+/// Every input field of the request, so nothing is approved unseen.
+pub fn Request.display_lines(request: Request) -> Vec<str> {
+    let first: Vec<str> = []
+    let rest: Vec<str> = []
+    if request.input is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = display_text(keys[i])
+            let text = values[i].as_str() ?? values[i].encode()
+            let lines: Vec<str> = []
+            if text.contains("\n") {
+                lines.push("$key:")
+                for line in text.split("\n") {
+                    lines.push("  ${display_text(line)}")
+                }
+            } else {
+                lines.push("$key: ${display_text(text)}")
+            }
+            if keys[i] == "command" || keys[i] == "file_path" || keys[i] == "notebook_path" {
+                first.append_move(move lines)
+            } else {
+                rest.append_move(move lines)
+            }
+        }
+    }
+    first.append_move(move rest)
+    first
+}
+
+@derive(std.Json)
+priv struct SavedTurn {
+    token: str
+    agent: str
+    task_id: Option<str>
+    asked: Vec<str>
+    cancellations: Vec<Notice>
+    paused_ms: u64
+    has_asked: bool = false
+}
+
+/// The open turns, for the next version under `--watch`. A waiting request
+/// cannot be saved, because its client holds an open connection.
+@derive(std.Json)
+pub struct SavedLedger {
+    priv last_id: u64
+    priv answer_limit: u64
+    priv turns: Vec<SavedTurn>
+}
+
+/// Whether no request waits for the operator or for its delivery.
+pub fn Ledger.is_empty(ledger: Ledger) -> bool { ledger.entries.is_empty() }
+
+pub fn Ledger.save(ledger: Ledger) -> SavedLedger {
+    let turns: Vec<SavedTurn> = []
+    for (token, turn) in ledger.turns.entries() {
+        turns.push(SavedTurn { token: token.clone(), agent: turn.agent.clone(), task_id: turn.task_id.clone(),
+            asked: turn.asked.items(), cancellations: turn.cancellations.clone(), paused_ms: turn.paused_ms, has_asked: turn.has_asked })
+    }
+    SavedLedger { last_id: ledger.last_id, answer_limit: ledger.answer_limit, turns: move turns }
+}
+
+pub fn SavedLedger.restore(saved: SavedLedger) -> Ledger {
+    let ledger = Ledger.new(saved.answer_limit)
+    ledger.last_id = saved.last_id
+    for turn in saved.turns {
+        let asked: Set<str> = Set.new()
+        for id in turn.asked { asked.insert(id.clone()) }
+        ledger.turns.insert(turn.token.clone(), Turn { agent: turn.agent.clone(), task_id: turn.task_id.clone(),
+            asked: move asked, cancellations: turn.cancellations.clone(), waiting: 0, has_asked: turn.has_asked, paused_since: .None, paused_ms: turn.paused_ms })
+    }
+    ledger
+}

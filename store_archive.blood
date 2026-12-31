@@ -1,0 +1,371 @@
+namespace bus_station.store
+
+pub enum ArchiveTargets {
+    Named(Vec<str>)
+    AllFinished
+    /// Everyone, because the operator asked for unfinished agents too.
+    All
+}
+
+pub struct ArchiveSkip {
+    pub id: str
+    pub reason: str
+}
+
+pub struct ArchiveResult {
+    pub archived: Vec<str>
+    pub skipped: Vec<ArchiveSkip>
+    /// Archived although their work is not finished, and why it is not.
+    pub unfinished: Vec<ArchiveSkip>
+    /// The oldest archived agents, stopped for good to make room.
+    pub removed: Vec<str>
+}
+
+priv const ARCHIVE_REQUEST_PREFIX: str = "operator-archive-finished-"
+priv const ARCHIVE_REQUEST_BODY: str = "Archive finished agents from the Agents view"
+
+pub fn is_archive_finished_control(request: Message) -> bool {
+    request.sender == "You" && request.channel == pair("You", "DispatchDesk") &&
+        request.request_id.starts_with(ARCHIVE_REQUEST_PREFIX) && request.body == ARCHIVE_REQUEST_BODY
+}
+
+/// A word without the full stop that ends its sentence, in lower case.
+priv fn named_word(word: str) -> str {
+    let end = word.rskip_bytes(word.len(), { b => b == '.' })
+    let bare: str = word[0..end].clone()
+    std.text.lower(bare)
+}
+
+priv fn archive_words(text: str) -> Set<str> {
+    let words: Set<str> = Set.new()
+    let word = ""
+    for ch in text.chars() {
+        if ch < 128 && (std.text.is_ascii_alnum(ch.to_u8()) || ch == '_' || ch == '-' || ch == '.') {
+            word.push_char(ch)
+        } else {
+            let _ = words.insert(named_word(word))
+            word = ""
+        }
+    }
+    let _ = words.insert(named_word(word))
+    words
+}
+
+/// Every name must appear as a whole word in the operator's own message.
+priv fn named_targets_grounded(text: str, names: Vec<str>) -> bool {
+    if names.is_empty() || names.len() > 12 {
+        return false
+    }
+    let words = archive_words(text)
+    for name in names {
+        if !valid_identity(name) || !words.contains(std.text.ascii_lower_str(name)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Candidate names for the model. The request still decides which are targets.
+pub fn archive_names_in_message(s: Station, text: str) -> Vec<str> {
+    let words = archive_words(text)
+    let names: Vec<str> = []
+    for id in s.launches.keys_view() {
+        if words.contains(std.text.ascii_lower_str(id)) {
+            names.push(id.clone())
+        }
+    }
+    names
+}
+
+/// Foreground Agents view only. Supply a fresh random ID.
+pub fn operator_request_archive_finished(mut s: Station, id: str, new_id: str, now: f64)
+    -> Message fails { Error } {
+    operator_only(s, id)?
+    publish(mut s, id, "$ARCHIVE_REQUEST_PREFIX$new_id", ARCHIVE_REQUEST_BODY, .Some("DispatchDesk"), .None, now)?
+}
+
+priv fn waits_for_answer(s: Station, id: str) -> bool {
+    let target = pair("DispatchDesk", id)
+    for row in s.history {
+        if row.sender != id || row.channel != target || !is_question(row.body) {
+            continue
+        }
+        let answered = if forwarded_to_operator(s, "DispatchDesk", row.seq) is .Some(link) {
+            s.question_answers.contains(link.forwarded_seq)
+        } else {
+            false
+        }
+        if !answered && !question_withdrawn(s, "DispatchDesk", row.seq, row.task_id, id) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_queued_message(s: Station, id: str) -> bool {
+    for row in s.history {
+        if row.sender != id && row.channel == pair(row.sender, id) &&
+            row.seq > (s.cursors.lookup("$id:${row.channel}") ?? 0) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_finished(status: str) -> bool {
+    status == "done" || status == "stopped"
+}
+
+/// A closed root task is also completion evidence for idle agents on its branch.
+priv fn archive_finished(s: Station, id: str, status: str) -> bool {
+    if is_finished(status) { return true }
+    if status != "idle" { return false }
+    let .Some(launch) = s.launches.lookup(id) else { return false }
+    let .Some(task) = launch.root else { return false }
+    let .Some(route) = s.routes.lookup(task) else { return false }
+    route.status == .Done && completed_after(s, route, route.assignment_seq, verifies_completion)
+}
+
+/// The status of an agent whose turn ended without a declared one. A turn that
+/// only answers somebody must not hide that the agent's own tasks are finished.
+pub fn resting_status(s: Station, id: str) -> str {
+    let finished = false
+    for route in s.routes.values_view() {
+        if !route_owned_by(route, id) { continue }
+        if route.status != .Done || !completed_after(s, route, route.assignment_seq, verifies_completion) { return "idle" }
+        finished = true
+    }
+    if finished { "done" } else { "idle" }
+}
+
+/// Walk the actual launch ledger, not claimed responsibilities. Neither a
+/// parent's nor a grandchild's status proves that a whole branch is idle.
+priv fn has_busy_descendant(s: Station, id: str, in_turn: Set<str>) -> bool {
+    let branch: Vec<str> = [id.clone()]
+    let next: u64 = 0
+    while next < branch.len() {
+        let parent = branch[next].clone()
+        next += 1
+        for launch in s.launches.values_view() {
+            if launch.parent != parent || branch.contains(launch.id) {
+                continue
+            }
+            if in_turn.contains(launch.id) {
+                return true
+            }
+            if s.responsibilities.lookup(launch.id) is .Some(row) && !archive_finished(s, launch.id, row.status) {
+                return true
+            }
+            branch.push(launch.id.clone())
+        }
+    }
+    false
+}
+
+/// A completion that proves finished work: any letter case, after spaces only.
+priv fn verifies_completion(body: str) -> bool {
+    starts_any_case(trim_start_by(body, { ch => ch == ' ' }), "DONE |")
+}
+
+/// Why an agent cannot be archived even when the operator insists.
+priv fn archive_refusal(s: Station, id: str) -> Option<str> {
+    if !is_managed(s, id) || !s.launches.contains(id) {
+        return .Some("not a managed agent created by this station")
+    }
+    if s.archived_agents.contains(id) { .Some("already archived") } else { .None }
+}
+
+/// Why an agent does not count as finished. An agent that the operator `asked`
+/// for may be idle without a completed task.
+priv fn unfinished_reason(s: Station, id: str, asked: bool, in_turn: Set<str>, now: f64) -> Option<str> {
+    let .Some(row) = s.responsibilities.lookup(id) else { return .None }
+    if in_turn.contains(id) || row.status == "running" || row.status == "queued" {
+        return .Some("has an active turn")
+    }
+    let unverified = false
+    for route in s.routes.values_view() {
+        if !route_owned_by(route, id) {
+            continue
+        }
+        if route.status != .Done && route.status != .Returned {
+            return .Some("still owns an unfinished task")
+        }
+        if route.status == .Done && !completed_after(s, route, route.assignment_seq, verifies_completion) {
+            unverified = true
+        }
+    }
+    if unverified {
+        return .Some("has no verified completion for its task")
+    }
+    for lease in s.bays.values_view() {
+        if lease.owner == id && live(lease, now) {
+            return .Some("has an active file lock")
+        }
+    }
+    if awaits_decision(s, id) {
+        return .Some("is waiting for an operator review")
+    }
+    if waits_for_answer(s, id) {
+        return .Some("is waiting for an operator answer")
+    }
+    if has_queued_message(s, id) {
+        return .Some("has a queued message")
+    }
+    if has_busy_descendant(s, id, in_turn) {
+        return .Some("has an unfinished managed descendant")
+    }
+    if row.status == "blocked" {
+        return .Some("is blocked, not finished")
+    }
+    if !(asked && row.status == "idle") && !archive_finished(s, id, row.status) {
+        return .Some("is not marked finished")
+    }
+    .None
+}
+
+priv fn find_agent(s: Station, name: str) -> Option<str> {
+    if s.directory.contains(name) {
+        return .Some(name.clone())
+    }
+    for id in s.directory.keys_view() {
+        if std.text.eq_ignore_ascii_case(id, name) {
+            return .Some(id.clone())
+        }
+    }
+    .None
+}
+
+/// Host-only view change with the agents that are in a turn right now. It hides
+/// agents from the operator and keeps their history. Agents that the operator
+/// named, or asked for as `All`, are hidden in any state. Nobody is stopped
+/// except the oldest finished ones above `max_archived`.
+pub fn archive_agents(mut s: Station, dispatcher: str, source_seq: u64, targets: ArchiveTargets,
+    in_turn: Set<str>, now: f64, max_archived: u64) -> ArchiveResult fails { Error } {
+    if dispatcher != "DispatchDesk" || !registered(s, dispatcher, "dispatcher") || !is_managed(s, dispatcher) {
+        fail Error { message: "managed Dispatcher only" }
+    }
+    let source = message_at(s, source_seq)?
+    if source.sender != "You" || source.channel != pair("You", dispatcher) || !registered(s, "You", "operator") {
+        fail Error { message: "expected the original operator message to this managed Dispatcher" }
+    }
+    let ids: Set<str> = Set.new()
+    let result = ArchiveResult { archived: [], skipped: [], unfinished: [], removed: [] }
+    let asked = !(targets is .AllFinished)
+    match targets {
+        .Named(names) => {
+            if !named_targets_grounded(source.body, names) {
+                fail Error { message: "operator did not name those agents in the newest request" }
+            }
+            for name in names {
+                if find_agent(s, name) is .Some(id) {
+                    let _ = ids.insert(id.clone())
+                } else {
+                    result.skipped.push(ArchiveSkip { id: name.clone(), reason: "agent not found" })
+                }
+            }
+        },
+        .AllFinished | .All => {
+            for id in s.launches.keys_view() {
+                if is_managed(s, id) && !s.archived_agents.contains(id) {
+                    let _ = ids.insert(id.clone())
+                }
+            }
+        },
+    }
+    let picked = ids.items()
+    picked.sort()
+    for id in picked {
+        if archive_refusal(s, id) is .Some(reason) {
+            result.skipped.push(ArchiveSkip { id: id.clone(), reason: reason.clone() })
+            continue
+        }
+        if unfinished_reason(s, id, asked, in_turn, now) is .Some(reason) {
+            let row = ArchiveSkip { id: id.clone(), reason: reason.clone() }
+            if !asked {
+                result.skipped.push(row)
+                continue
+            }
+            result.unfinished.push(row)
+        }
+        result.archived.push(id.clone())
+    }
+    for id in result.archived { let _ = s.archived_agents.insert(id.clone()) }
+    archive_tasks(mut s)
+    result.removed = remove_oldest_archived(mut s, in_turn, now, max_archived)
+    result
+}
+
+/// Stopped by the station to make room in the archive. It never runs again.
+priv fn removed_from_archive(s: Station, id: str) -> bool {
+    s.archived_agents.contains(id) && stopped_managed(s, id)
+}
+
+priv fn has_kept_child(s: Station, id: str) -> bool {
+    for launch in s.launches.values_view() {
+        if launch.parent == id && !stopped_managed(s, launch.id) { return true }
+    }
+    false
+}
+
+/// Stop the oldest archived agents above the limit for good. Their records stay,
+/// because the history and other agents refer to them. One with unfinished work
+/// or with a child that still runs is passed over, even if the limit is exceeded.
+priv fn remove_oldest_archived(mut s: Station, in_turn: Set<str>, now: f64, max_archived: u64) -> Vec<str> {
+    let kept: Vec<str> = []
+    for id in s.archived_agents.items() {
+        if !stopped_managed(s, id) { kept.push(id.clone()) }
+    }
+    let removed: Vec<str> = []
+    for id in kept {
+        if kept.len() - removed.len() <= max_archived { break }
+        if has_kept_child(s, id) || unfinished_reason(s, id, true, in_turn, now).is_some() { continue }
+        let .Some(row) = s.responsibilities.lookup(id) else { continue }
+        row.status = "stopped"
+        s.responsibilities.insert(id.clone(), move row)
+        removed.push(id.clone())
+    }
+    removed
+}
+
+/// A task leaves the operator's list with its last agent, finished or not. It is
+/// stored, so reusing an agent elsewhere does not bring the task back.
+priv fn archive_tasks(mut s: Station) {
+    let tasks: Vec<str> = []
+    for route in s.routes.values_view() {
+        let .Some(owner) = route.owner else { continue }
+        if !s.archived_agents.contains(owner) {
+            continue
+        }
+        let visible = false
+        for launch in s.launches.values_view() {
+            if launch.root == .Some(route.task_id.clone()) && !s.archived_agents.contains(launch.id) {
+                visible = true
+            }
+        }
+        if !visible {
+            tasks.push(route.task_id.clone())
+        }
+    }
+    for task in tasks {
+        let _ = s.archived_tasks.insert(task.clone())
+    }
+}
+
+/// Whether a delivery is genuinely new work: a root task or its update, or a
+/// message from the agent that supervises this one. Reminders and reports are
+/// not, so an agent archived with unfinished work stays hidden while it goes on.
+pub fn brings_new_work(s: Station, id: str, msg: Message) -> bool fails { Error } {
+    (msg.sender != "DispatchDesk" && parent_identity(s, id) == .Some(msg.sender.clone())) ||
+        managed_root_delivery(s, id, msg.seq)?.is_some()
+}
+
+/// Return an agent to the active view when genuinely new work is delivered.
+/// A managed heartbeat is not work and never clears this marker. The agent's
+/// open tasks return with it; finished ones stay hidden.
+pub fn unarchive_for_managed_turn(mut s: Station, id: str) {
+    // Keeps the order of the others, which is their age in the archive.
+    let _ = s.archived_agents.shift_remove(id)
+    for route in s.routes.values_view() {
+        if route_owned_by(route, id) && route.status != .Done { let _ = s.archived_tasks.remove(route.task_id) }
+    }
+}

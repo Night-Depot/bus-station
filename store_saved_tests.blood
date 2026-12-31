@@ -1,0 +1,34 @@
+namespace bus_station.store
+
+/// A station with something in every part of its state.
+priv fn full_station() -> Station fails { Error } {
+    let s = archive_fixture()?
+    let owner = launched_owner(mut s, "depot")?
+    let _ = assign_text(mut s, "links", "Alpha", "Fix https://github.com/acme/one/issues/7")?
+    let _ = reserve_many(mut s, "Alpha", ["a.txt"], 60, 100.0)?
+    let _ = request_review(mut s, "Alpha", "links", "Implementation", "r1", "preview", REVIEW_A, 100.0)?
+    let _ = ask_operator(mut s, owner, "depot", "colour", "Which colour?", ["Red", "Blue"], 100.0)?
+    assert set_initial_semantic_title(mut s, "DispatchDesk", "depot", "A short title")
+    // What a longer conversation leaves behind.
+    s.notices.insert("Alpha", 1)
+    s.declines.insert("depot:Beta", Decline { task_id: "depot", owner: "Beta", assignment_seq: 1, reason: "busy", event_seq: .Some(2) })
+    s.amendments.insert("depot", 3)
+    s.managed_receipts.insert("Alpha", 4)
+    s.forwarded_questions.push(ForwardedQuestion { dispatcher: "DispatchDesk", original_seq: 5, forwarded_seq: 6 })
+    s.question_answers.insert(6, 7)
+    s.followups.insert(8, "depot")
+    let _ = s.archived_agents.insert("Gamma")
+    let _ = s.archived_tasks.insert("old")
+    s
+}
+
+test "a saved station is the same after its restore" {
+    let text = std.json.encode(full_station()?.save())
+    let value = std.json.Value.parse(text)?
+    let empty: Vec<str> = []
+    let .Object { keys, values } = value else { assert false; return }
+    for i in 0..keys.len() { if values[i].len() == 0 { empty.push(keys[i].clone()) } }
+    assert empty == []
+    let restored = std.json.decode<SavedStation>(text)?.restore()
+    assert std.json.encode(restored.save()) == text
+}

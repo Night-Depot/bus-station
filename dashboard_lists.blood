@@ -1,0 +1,216 @@
+/// The full list behind each section of the board. Nothing here decides
+/// anything: rows only open another view or aim the next message at a task.
+namespace bus_station.dashboard
+
+priv fn listing(data: Data, endpoint: str, title: str, width: u64) -> Vec<Row> {
+    let rows = heading(data, endpoint, width)
+    rows.append_move(wrap("  ‹ Back to station  ·  Esc", width, .Some(.Back), .Some(.Cyan)))
+    rows.append_move(wrap(title, width, .None, .Some(.Cyan)))
+    rows
+}
+
+/// Heading of a view that belongs to the operator's own work.
+priv fn work_heading(title: str, tone: Tone, width: u64, height: u64) -> Vec<Row> {
+    let rows: Vec<Row> = [single("‹ Esc back", width, .Some(.Back), .Some(.Grey))]
+    if height >= 6 { rows.push(single(title, width, .None, .Some(tone))) }
+    rows
+}
+
+priv fn agent_count(data: Data) -> u64 {
+    let total: u64 = 0
+    for agent in data.agents {
+        if agent.role != "operator" { total += 1 }
+    }
+    total
+}
+
+priv fn managed_agents(data: Data, width: u64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for branch in tree(data.agents) {
+        let agent = data.agents[branch.index]
+        let target = open(.Prompt { agent: agent.id.clone() })
+        let (label, tone) = managed_label(agent, branch.prefix)
+        let work = work_row(data, agent, label, tone, width, target)
+        // Drop a scope only when the row above already shows it whole.
+        let repeated = false
+        if work is .Some(row) {
+            for task in data.tasks {
+                if task.title == agent.scope.trim() && row.text.contains(task.title) { repeated = true }
+            }
+            rows.push(row.clone())
+        } else {
+            rows.append_move(wrap(label, width, target, .Some(tone)))
+        }
+        if agent.scope.is_empty() || repeated { continue }
+        let indent = ""
+        for c in branch.prefix.chars() { indent.push(if c == 0x2502 { "│" } else { " " }) }
+        rows.push(single("$indent  ${visible(agent.scope, 100)}", width, target, .Some(.Dark)))
+    }
+    rows
+}
+
+priv fn agent_rows(data: Data, width: u64) -> Vec<Row> {
+    if agent_count(data) == 0 { return wrap("  No registered agents.", width, .None, .None) }
+    if data.managed() { return managed_agents(data, width) }
+    let rows: Vec<Row> = []
+    for branch in tree(data.agents) {
+        let agent = data.agents[branch.index]
+        let (label, tone) = manual_label(agent, data.now)
+        // Three cells of a branch are one level, shown as two spaces.
+        let depth = (width_of(branch.prefix) - 2) / 3
+        rows.append_move(wrap("${"  ".repeat(depth)}$label", width, open(.Prompt { agent: agent.id.clone() }), tone))
+    }
+    rows
+}
+
+priv fn lock_rows(data: Data, width: u64) -> Vec<Row> {
+    if data.locks.is_empty() { return wrap("  No reserved files.", width, .None, .None) }
+    let rows: Vec<Row> = []
+    for lock in data.locks { rows.append_move(wrap(lock_label(lock, data.now), width, .None, .None)) }
+    rows
+}
+
+priv fn dialog_rows(data: Data, width: u64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for dialog in dialogs(data) {
+        let (label, tone) = dialog_label(dialog, data.managed(), data.now)
+        rows.append_move(wrap(label, width, open(.Private { first: dialog.first.clone(), second: dialog.second.clone() }), tone))
+    }
+    if rows.is_empty() { wrap("  No private chats.", width, .None, .None) } else { rows }
+}
+
+/// A heading and the text, short until the operator unfolds it.
+priv fn message_rows(message: Message, label: str, tone: Option<Tone>, short: u64, width: u64, expanded: Set<u64>) -> Vec<Row> {
+    let target: Option<Target> = .Some(.Message { seq: message.seq })
+    let rows = wrap(label, width, target, tone)
+    let body = if expanded.contains(message.seq) { full(message.body) } else { visible(message.body, short) }
+    rows.append_move(wrap("    $body", width, target, .None))
+    rows
+}
+
+priv fn global_rows(data: Data, width: u64, expanded: Set<u64>) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for message in data.global {
+        let urgent = data.managed() && reroute(message.body)
+        let label = "#${message.seq}  ${age(data.now, message.created)}  ${visible(message.sender, 80)}"
+        rows.append_move(message_rows(message, if urgent { "  REROUTE · $label" } else { "  $label" },
+            .Some(if urgent { .Yellow } else { .Green }), 140, width, expanded))
+    }
+    if rows.is_empty() { wrap("  No global messages.", width, .None, .None) } else { rows }
+}
+
+priv fn between(message: Message, first: str, second: str) -> bool {
+    (message.sender == first && message.recipient == second) || (message.sender == second && message.recipient == first)
+}
+
+priv fn private_rows(data: Data, first: str, second: str, width: u64, expanded: Set<u64>) -> (u64, Vec<Row>) {
+    let rows: Vec<Row> = []
+    let count: u64 = 0
+    let managed = data.managed()
+    for message in data.private {
+        if !between(message, first, second) { continue }
+        count += 1
+        let state = if message.acknowledged { "ACK" } else { "UNACKED" }
+        let pair = "${visible(message.sender, 80)} → ${visible(message.recipient, 80)}"
+        let when = age(data.now, message.created)
+        let urgent = managed && reroute(message.body)
+        let label = if managed {
+            "  #${message.seq} ${if urgent { "REROUTE · " } else { "" }}$state  $pair · $when"
+        } else {
+            "  #${message.seq}  $when  $pair  $state"
+        }
+        let tone: Tone = if urgent || !message.acknowledged { .Yellow } else { .Green }
+        rows.append_move(message_rows(message, label, .Some(tone), 200, width, expanded))
+    }
+    (count, rows)
+}
+
+/// Task state and owner, with the agent counts at the end of the row.
+priv fn task_line(task: Task, width: u64, target: Option<Target>) -> Row {
+    let suffix = counts(task, width)
+    let taken = width_of(suffix)
+    if taken >= width { return single("${task.active}/${task.launched}", width, target, .Some(.Grey)) }
+    let status = status_label(task_state(task))
+    let owner = if task.owner.is_empty() { "Unassigned" } else { visible(task.owner, 45) }
+    let line = clip("  $status · $owner", width - taken)
+    let lead = "  $status"
+    if !line.starts_with(lead) { return single("$line$suffix", width, target, .Some(.Grey)) }
+    let rest: str = line[lead.len()..line.len()].clone()
+    styled([part(lead, .Some(status_tone(status))), part("$rest$suffix", .Some(.Grey))], width, target)
+}
+
+priv fn review_target(review: Review) -> Option<Target> {
+    open(.Review { id: review.id.clone(), revision: review.revision.clone() })
+}
+
+priv fn task_rows(data: Data, width: u64, height: u64) -> Vec<Row> {
+    let rows: Vec<Row> = [styled(
+        [part("Let Dispatcher choose", .Some(.Cyan)), part(" · no task selected", .Some(.Grey))], width, .Some(.Task { id: .None }))]
+    if data.tasks.is_empty() {
+        rows.push(single("No assigned tasks yet.", width, .None, .Some(.Grey)))
+        return rows
+    }
+    rows.append_move(wrap("Select a task to attach your next message to it.", width, .None, .Some(.Grey)))
+    for task in data.tasks {
+        let target: Option<Target> = .Some(.Task { id: .Some(task.id.clone()) })
+        let title: Vec<Part> = [part("▸ ", .Some(.Grey))]
+        title.append_move(title_parts(visible(task.title, 180), .Some(task_tone(task.id))))
+        rows.push(styled(title, width, target))
+        for review in data.reviews {
+            if review.task != task.id { continue }
+            rows.push(styled([part("  Review · ", .Some(.Magenta)), part(visible(review.title, 80), .None)], width, review_target(review)))
+        }
+        for question in data.questions {
+            if question.task != task.id { continue }
+            rows.push(styled([part("  Question · ", .Some(.Yellow)), part(visible(question.asker, 35), .None)],
+                width, .Some(.Question { seq: question.seq })))
+        }
+        if height >= 6 { rows.push(task_line(task, width, target)) }
+    }
+    rows
+}
+
+priv fn review_list(data: Data, width: u64) -> Vec<Row> {
+    if data.reviews.is_empty() { return [single("No reviews waiting.", width, .None, .Some(.Grey))] }
+    let rows = wrap("Open a review to read the preview, approve its revision, or ask for changes.", width, .None, .Some(.Grey))
+    for review in data.reviews {
+        rows.push(styled([part("▸ ", .Some(.Magenta)), part(visible(review.title, 180), .None),
+            part(" · revision ${visible(review.revision, 40)}", .Some(.Grey))], width, review_target(review)))
+    }
+    rows
+}
+
+priv fn question_list(data: Data, width: u64) -> Vec<Row> {
+    if data.questions.is_empty() { return [single("No questions waiting.", width, .None, .Some(.Grey))] }
+    let rows: Vec<Row> = []
+    for question in data.questions {
+        let target: Option<Target> = .Some(.Question { seq: question.seq })
+        let title = data.title(question.task)
+        rows.push(single("▸ ${visible(if title.is_empty() { "Question from agent" } else { title }, 100)} · ${visible(question.asker, 36)}",
+            width, target, .Some(.Yellow)))
+        let excerpt = ""
+        for line in human_question(question.body).split("\n") {
+            if excerpt.is_empty() { excerpt = line.trim().clone() }
+        }
+        rows.push(single("  ${visible(excerpt, 160)}", width, target, .None))
+    }
+    rows
+}
+
+/// Header and body of a list, or nothing for a view that is not one.
+priv fn list_view(data: Data, view: View, endpoint: str, width: u64, height: u64, expanded: Set<u64>) -> (Vec<Row>, Vec<Row>) {
+    match view {
+        .Agents => (listing(data, endpoint, "Agents  ·  ${agent_count(data)} registered", width), agent_rows(data, width)),
+        .Locks => (listing(data, endpoint, "File Locks  ·  ${data.locks.len()} reserved", width), lock_rows(data, width)),
+        .Global => (listing(data, endpoint, "Global Messages  ·  ${data.global.len()} messages  ·  newest first", width), global_rows(data, width, expanded)),
+        .PrivateList => (listing(data, endpoint, "Private Chats  ·  ${dialogs(data).len()} dialogs", width), dialog_rows(data, width)),
+        .Private { first, second } => {
+            let (count, rows) = private_rows(data, first, second, width, expanded)
+            (listing(data, endpoint, "Private Chat  ·  ${visible(first, 80)} ↔ ${visible(second, 80)}  ·  $count messages", width), rows)
+        },
+        .Tasks => (work_heading("Choose Where to Send", .Text, width, height), task_rows(data, width, height)),
+        .Questions => (work_heading("Questions", .Yellow, width, height), question_list(data, width)),
+        .Reviews => (work_heading("Waiting for You", .Magenta, width, height), review_list(data, width)),
+        _ => ([], []),
+    }
+}

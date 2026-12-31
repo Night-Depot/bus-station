@@ -1,0 +1,146 @@
+namespace bus_station.store
+
+priv fn routing_fixture() -> Station fails { Error } {
+    let s = Station.new()
+    register(mut s, "You", "operator", 100.0)?
+    register(mut s, "DispatchDesk", "dispatcher", 100.0)?
+    for id in ["Alpha", "Beta", "Gamma", "Delta"] {
+        register(mut s, id, "orchestrator", 100.0)?
+    }
+    s
+}
+
+priv fn original(mut s: Station, task: str) -> Message fails { Error } {
+    publish(mut s, "You", "request-$task", "Original request 🚌 unchanged", .Some("DispatchDesk"), .Some(task.clone()), 100.0)?
+}
+
+test "hierarchy delivers private managed work through the host in order" {
+    let s = routing_fixture()?
+    let manager = allocate_child(mut s, "DispatchDesk", "manager", "large task", "root", 101.0)?
+    let orch = allocate_child(mut s, manager, "orchestrator", "API", "api", 101.0)?
+    let worker = allocate_child(mut s, orch, "worker", "tests", "tests", 101.0)?
+    assert !(try allocate_child(mut s, worker, "worker", "bad", "x", 101.0)).is_ok()
+    assert !(try allocate_child(mut s, "DispatchDesk", "worker", "bad", "x", 101.0)).is_ok()
+    assert parent_identity(s, worker) == .Some(orch.clone())
+    let message = publish(mut s, orch, "work", "private tests request", .Some(worker.clone()), .Some("tests"), 101.0)?
+    let _ = publish(mut s, worker, "result", "private tests result", .Some(orch.clone()), .Some("tests"), 102.0)?
+    assert pending_events(mut s, worker, 102.0)?.len() == 1
+    assert read(s, worker, .Some(orch.clone()), 10)?.messages.len() == 2
+    let .Some(delivery) = managed_next_private(s, worker)? else { assert false; return }
+    assert delivery.seq == message.seq
+    assert !(try managed_ack_private(mut s, worker, message.seq + 1)).is_ok()
+    managed_ack_private(mut s, worker, message.seq)?
+    assert managed_next_private(s, worker)?.is_none()
+    let roster = std.json.encode(responsibility_directory(s, 101.0))
+    assert roster.contains("API")
+    assert !roster.contains("private tests")
+    let _ = set_responsibility(mut s, worker, "retained parent", "tests")?
+    assert owns_child(s, orch, worker)
+}
+
+test "routing assignment copies original once and claim pins the exact owner and sequence" {
+    let s = routing_fixture()?
+    let request = original(mut s, "a")?
+    assert !(try publish(mut s, "DispatchDesk", "manual", "bypass", .Some("Alpha"), .Some("a"), 100.0)).is_ok()
+    let assignment = forward_private(mut s, "DispatchDesk", request.seq, "Alpha", .None, 100.0)?
+    assert assignment.body == request.body
+    assert assignment.task_id == request.task_id
+    let duplicate = forward_private(mut s, "DispatchDesk", request.seq, "Alpha", .None, 101.0)?
+    assert duplicate.seq == assignment.seq
+    assert !(try forward_private(mut s, "DispatchDesk", request.seq, "Beta", .None, 101.0)).is_ok()
+    assert !(try claim_task(mut s, "Beta", "a", assignment.seq)).is_ok()
+    assert !(try claim_task(mut s, "Alpha", "a", request.seq)).is_ok()
+    assert claim_task(mut s, "Alpha", "a", assignment.seq)?.status == "started"
+    assert !(try return_task(mut s, "Alpha", "a", assignment.seq, "wrong scope", 101.0)).is_ok()
+    let _ = publish(mut s, "Alpha", "still-open", "RESULT | context", .Some("DispatchDesk"), .Some("a"), 101.0)?
+    assert !(try declare_status(mut s, "Alpha", "done")).is_ok()
+    let _ = publish(mut s, "Alpha", "complete", "DONE | shipped", .Some("DispatchDesk"), .Some("a"), 101.0)?
+    assert declare_status(mut s, "Alpha", "done")?.status == "done"
+}
+
+test "routing limits reroute attempts and preserves an immutable original message" {
+    let s = routing_fixture()?
+    let request = original(mut s, "a")?
+    let first = assign_root(mut s, "DispatchDesk", "a", "Alpha", .None, 100.0)?
+    let back = return_task(mut s, "Alpha", "a", first.seq, "wrong scope", 100.0)?
+    let event = back.event_seq ?? 0
+    assert event > 0
+    assert !(try return_task(mut s, "Alpha", "a", first.seq, "changed reason", 100.0)).is_ok()
+    assert return_task(mut s, "Alpha", "a", first.seq, "wrong scope", 100.0)?.duplicate == .Some(true)
+    let .Some(pending) = returned_task(s, "DispatchDesk", event)? else { assert false; return }
+    assert pending.original.seq == request.seq
+    assert pending.rejected[0] == "Alpha"
+    assert !(try assign_root(mut s, "DispatchDesk", "a", "Alpha", .Some(event), 100.0)).is_ok()
+    assert !(try assign_root(mut s, "DispatchDesk", "a", "Beta", .Some(event + 1), 100.0)).is_ok()
+    let second = forward_private(mut s, "DispatchDesk", event, "Beta", .None, 100.0)?
+    assert second.body == request.body
+    assert !(try return_task(mut s, "Alpha", "a", second.seq, "wrong scope", 100.0)).is_ok()
+    let event_two = return_task(mut s, "Beta", "a", second.seq, "out of scope", 100.0)?.event_seq ?? 0
+    let third = forward_private(mut s, "DispatchDesk", event_two, "Gamma", .None, 100.0)?
+    let event_three = return_task(mut s, "Gamma", "a", third.seq, "unavailable", 100.0)?.event_seq ?? 0
+    assert !(try forward_private(mut s, "DispatchDesk", event_three, "Delta", .None, 100.0)).is_ok()
+}
+
+test "routing defers managed return until an exited turn and guards reservation batches" {
+    let s = routing_fixture()?
+    let child = allocate_child(mut s, "DispatchDesk", "orchestrator", "API", "a", 100.0)?
+    let _ = original(mut s, "a")?
+    let _ = original(mut s, "b")?
+    let a = assign_root(mut s, "DispatchDesk", "a", child, .None, 100.0)?
+    let b = assign_root(mut s, "DispatchDesk", "b", child, .None, 100.0)?
+    assert !(try reserve_many(mut s, child, ["x"], 10, 100.0)).is_ok()
+    assert reservations(s, 100.0).is_empty()
+    let ret = return_task(mut s, child, "a", a.seq, "out of scope", 100.0)?
+    assert ret.finish_turn == .Some(true)
+    assert ret.event_seq.is_none()
+    assert !(try assign_root(mut s, "DispatchDesk", "a", "Beta", .None, 100.0)).is_ok()
+    assert !(try reserve_many(mut s, child, ["x"], 10, 100.0)).is_ok()
+    assert !(try publish(mut s, child, "late", "late work", .None, .None, 100.0)).is_ok()
+    finish_task_returns(mut s, child, 100.0)?
+    let event = return_task(mut s, child, "a", a.seq, "out of scope", 100.0)?.event_seq ?? 0
+    assert event > b.seq
+    let _ = assign_root(mut s, "DispatchDesk", "a", "Beta", .Some(event), 100.0)?
+    assert !(try reserve_many(mut s, child, [".git/index"], 10, 100.0)).is_ok()
+    let _ = reserve_many(mut s, child, ["x"], 10, 100.0)?
+    assert !(try return_task(mut s, child, "b", b.seq, "would duplicate work", 100.0)).is_ok()
+}
+
+test "routing blocks abnormal returns and stopped owners without opening replacement work" {
+    let s = routing_fixture()?
+    let child = allocate_child(mut s, "DispatchDesk", "orchestrator", "API", "a", 100.0)?
+    let _ = original(mut s, "a")?
+    let _ = original(mut s, "b")?
+    let a = assign_root(mut s, "DispatchDesk", "a", child, .None, 100.0)?
+    let _ = assign_root(mut s, "DispatchDesk", "b", child, .None, 100.0)?
+    let _ = return_task(mut s, child, "a", a.seq, "out of scope", 100.0)?
+    block_pending_returns(mut s, child, 100.0)?
+    block_owned_root_tasks(mut s, child, 100.0)?
+    finish_task_returns(mut s, child, 100.0)?
+    assert !(try assign_root(mut s, "DispatchDesk", "a", "Beta", .None, 100.0)).is_ok()
+    assert !(try assign_root(mut s, "DispatchDesk", "b", "Beta", .None, 100.0)).is_ok()
+    let cards = operator_tasks(s, "You")?
+    assert cards.len() == 2
+    assert cards[0].id == "b"
+    assert cards[0].status == "blocked"
+    assert cards[0].owner == child
+    assert cards[1].status == "blocked"
+    assert cards[1].owner.is_empty()
+}
+
+test "routing cards use actual launch scope and keep metadata operator-scoped" {
+    let s = routing_fixture()?
+    let manager = allocate_child(mut s, "DispatchDesk", "manager", "root", "a", 100.0)?
+    let _ = original(mut s, "a")?
+    let _ = assign_root(mut s, "DispatchDesk", "a", manager, .None, 100.0)?
+    record_managed_launch(mut s, "DispatchDesk", manager, "a")?
+    let child = allocate_child(mut s, manager, "orchestrator", "API", "subtask", 100.0)?
+    record_managed_launch(mut s, manager, child, "subtask")?
+    assert set_initial_semantic_title(mut s, "DispatchDesk", "a", "API integration")
+    let card = operator_tasks(s, "You")?[0]
+    assert card.agents_active == 2
+    assert card.agents_launched == 2
+    assert card.title == "API integration"
+    let _ = set_responsibility(mut s, child, "new", "other")?
+    assert operator_tasks(s, "You")?[0].agents_active == 1
+    assert !(try operator_tasks(s, "Alpha")).is_ok()
+}

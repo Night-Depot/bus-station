@@ -1,0 +1,248 @@
+/// What the session log records about the station. One look per step compares
+/// the state with what was recorded; provider turns report as they run.
+namespace bus_station.protocol
+
+// Short title questions are nobody's own turn.
+priv const TITLE_AUTHOR: str = "titles"
+// Turns of one agent whose prompts the operator can still read.
+priv const KEPT_PROMPTS: u64 = 5
+
+priv fn wall_ns() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns }
+
+/// Record this run from now on in the store on `port`. Only `--watch` does.
+pub fn StationApp.start_log(mut app: StationApp, session: str, project: str, port: u16, address: str, managed: bool)
+    needs { std.sys.Clock } {
+    let now = wall_ns()
+    app.log.open(session, project, port, now)
+    // All MCP session tokens start with it.
+    app.log.hide(app.session_prefix)
+    app.log.add(now, .{ event: "station_start", agent: bus_station.session_log.STATION, text: "Station started on http://$address for $project",
+        fields: [("mode", if managed { "dispatcher" } else { "manual" }), ("version", bus_station.VERSION)] })
+}
+
+priv fn start_turn(mut app: StationApp, config: bus_station.managed_provider.Config, agent: str, task: Option<str>, prompt: str,
+    limit_ms: u64 = bus_station.managed_provider.TURN_MS, image: Vec<str> = []) -> bus_station.managed_provider.Turn
+    needs { std.sys.Clock, bus_station.carried.Children, std.sys.Fs } fails { std.sys.IoError, bus_station.managed_provider.Error } {
+    let label = bus_station.managed_provider.Label { turn: app.log.next_turn(), agent: agent.clone(), task: task.clone() ?? "" }
+    let turn = bus_station.managed_provider.Turn.start_image(config, prompt, limit_ms, image) catch {
+        err => {
+            log_turn_start(mut app, config, label, "turn_end", "did not start", "failed")
+            fail err
+        },
+    }
+    log_turn_start(mut app, config, label, "turn_start", "started", "")
+    if agent != TITLE_AUTHOR {
+        keep_prompt(mut app, config, agent, label.task, prompt)
+        app.log.active.insert(agent.clone(), bus_station.session_log.ActiveTurn { provider: config.provider.label(), turn: label.turn.clone() })
+    }
+    turn.label = move label
+    turn
+}
+
+priv fn keep_prompt(mut app: StationApp, config: bus_station.managed_provider.Config, agent: str, task: str, prompt: str)
+    needs { std.sys.Clock } {
+    let given = app.operator_prompts(agent)
+    let instructed = config.takes_instructions()
+    if instructed { given.instructions = config.instructions.clone() }
+    let turns: Vec<bus_station.dashboard.GivenTurn> = [bus_station.dashboard.GivenTurn { at: wall_ns().to_f64() / 1_000_000_000.0, task: task.clone(), text: prompt.clone(), instructed }]
+    turns.append_move(std.mem.take(mut given.turns))
+    turns.truncate(KEPT_PROMPTS)
+    given.turns = move turns
+    app.prompted.insert(agent.clone(), move given)
+}
+
+/// Foreground only: what the station gave to this agent.
+pub fn StationApp.operator_prompts(app: StationApp, agent: str) -> bus_station.dashboard.AgentPrompts {
+    app.prompted.lookup(agent) ?? bus_station.dashboard.AgentPrompts { agent: agent.clone() }
+}
+
+priv fn log_turn_start(mut app: StationApp, config: bus_station.managed_provider.Config, label: bus_station.managed_provider.Label,
+    event: str, text: str, outcome: str) needs { std.sys.Clock } {
+    let provider = config.provider.label()
+    app.log.add(wall_ns(), .{ event: event.clone(), agent: label.agent.clone(), text: "$provider turn with ${config.model} $text",
+        task: label.task.clone(), provider: move provider, turn: label.turn.clone(),
+        fields: [("model", config.model.clone()), ("role", config.role.clone()), ("conversation", config.session.clone()), ("outcome", outcome.clone())] })
+}
+
+/// Advance a turn and record what it printed and how it ended.
+priv fn pump_turn(mut app: StationApp, mut turn: bus_station.managed_provider.Turn, paused_ms: u64 = 0) -> bus_station.managed_provider.Progress
+    needs { std.sys.Clock, bus_station.carried.Children } fails { std.sys.IoError } {
+    let progress = try turn.pump(paused_ms)
+    for line in turn.take_lines() {
+        let shown = bus_station.session_log.describe(line.text)
+        app.log.add(wall_ns(), .{ event: "output", agent: turn.label.agent.clone(), task: turn.label.task.clone(),
+            provider: turn.provider().label(), turn: turn.label.turn.clone(), text: if shown.text.is_empty() { line.text.clone() } else { shown.text.clone() },
+            raw: if shown.text.is_empty() { "" } else { line.text.clone() },
+            fields: [("stream", if line.stderr { "stderr" } else { "stdout" }), ("type", shown.kind.clone()), ("tool", shown.tool.clone()),
+                ("piece", if line.piece == 0 { "" } else { "${line.piece}" })] })
+    }
+    match progress {
+        .Ok(.Running) => (),
+        .Ok(.Finished(_)) => end_turn(mut app, turn, "finished", ""),
+        .Ok(.Failed(reason)) => end_turn(mut app, turn, "failed", reason),
+        .Err(_) => end_turn(mut app, turn, "failed", "pipe I/O failed"),
+    }
+    progress?
+}
+
+priv fn end_turn(mut app: StationApp, turn: bus_station.managed_provider.Turn, outcome: str, reason: str) needs { std.sys.Clock } {
+    let provider = turn.provider().label()
+    let detail = if reason.is_empty() { "" } else { ": $reason" }
+    app.log.add(wall_ns(), .{ event: "turn_end", agent: turn.label.agent.clone(), task: turn.label.task.clone(), provider: provider.clone(),
+        turn: turn.label.turn.clone(), text: "$provider turn $outcome$detail", fields: [("outcome", outcome.clone()), ("exit", turn.exit_text())] })
+    if turn.label.agent != TITLE_AUTHOR { let _ = app.log.active.remove(turn.label.agent) }
+}
+
+/// Record the turns that the station is about to stop.
+pub fn Coordinator.log_unfinished(mut supervisor: Coordinator, mut app: StationApp) needs { std.sys.Clock } {
+    let reason = "the station stopped"
+    if supervisor.active is .Some(open) { end_turn(mut app, open.turn, "stopped", reason) }
+    for run in supervisor.agents {
+        if run.active is .Some(open) { end_turn(mut app, open.turn, "stopped", reason) }
+    }
+    for title in supervisor.titles { end_turn(mut app, title.turn, "stopped", reason) }
+}
+
+/// Record everything that changed since the last look.
+pub fn StationApp.observe(mut app: StationApp) needs { std.sys.Clock } {
+    if app.log.session.is_empty() { return }
+    let now = wall_ns()
+    log_messages(mut app, now)
+    log_agents(mut app, now)
+    log_tasks(mut app, now)
+    log_leases(mut app, now)
+    log_cards(mut app, now)
+}
+
+priv fn log_messages(mut app: StationApp, now: i64) {
+    let chat = bus_station.store.registered(app.station, "You", "operator")
+    for msg in bus_station.store.history_after(app.station, app.log.seen.message) {
+        app.log.seen.message = msg.seq
+        let parts = msg.channel.split(":")
+        let private = parts.len() == 3
+        let to = if !private { "" } else if parts[1] == msg.sender { parts[2].clone() } else { parts[1].clone() }
+        app.log.add(now, .{ event: if chat && msg.sender == "You" { "operator_message" } else { "message" }, agent: msg.sender.clone(), text: msg.body.clone(),
+            task: msg.task_id.clone() ?? "", time: (msg.created * 1_000_000_000.0).to_i64(),
+            fields: [("channel", if private { "private" } else { "global" }), ("to", move to), ("seq", "${msg.seq}"), ("request", msg.request_id.clone())] })
+    }
+}
+
+priv fn log_agents(mut app: StationApp, now: i64) {
+    for fact in bus_station.store.agent_facts(app.station, now.to_f64() / 1_000_000_000.0) {
+        let row = fact.row
+        let status = row.status.clone() ?? ""
+        let state = "$status|${row.task_id.clone() ?? ""}|${row.responsibility.clone() ?? ""}"
+        let old = app.log.seen.agents.lookup(row.id)
+        let events: Vec<(str, str)> = []
+        if old is .Some(seen) {
+            if seen.state != state { events.push(("agent_status", "is $status")) }
+            if seen.archived != fact.archived { events.push(if fact.archived { ("agent_archived", "was archived") } else { ("agent_restored", "is back from the archive") }) }
+            if seen.online && !row.online { events.push(if row.managed { ("agent_exit", "stopped") } else { ("agent_offline", "went silent") }) }
+            if !seen.online && row.online { events.push(("agent_online", "is online again")) }
+            if events.is_empty() { continue }
+        } else {
+            events.push(("agent_start", "joined as ${row.role}"))
+        }
+        for (event, text) in events {
+            app.log.add(now, .{ event: event.clone(), agent: row.id.clone(), text: "${row.id} $text", task: row.task_id.clone() ?? "",
+                fields: [("role", row.role.clone()), ("status", status.clone()), ("parent", row.parent.clone() ?? ""), ("responsibility", row.responsibility.clone() ?? "")] })
+        }
+        app.log.seen.agents.insert(row.id.clone(), .{ state: move state, online: row.online, archived: fact.archived })
+    }
+}
+
+priv fn log_tasks(mut app: StationApp, now: i64) {
+    for task in bus_station.store.task_facts(app.station) {
+        let state = "${task.status}|${task.owner}|${task.attempts}|${task.archived}"
+        if app.log.seen.tasks.lookup(task.id) == .Some(state.clone()) { continue }
+        app.log.seen.tasks.insert(task.id.clone(), move state)
+        let archived = if task.archived { ", archived" } else { "" }
+        app.log.add(now, .{ event: "task", agent: if task.owner.is_empty() { DISPATCHER } else { task.owner.clone() }, task: task.id.clone(),
+            text: "Task ${task.id} is ${task.status}$archived",
+            fields: [("status", task.status.clone()), ("owner", task.owner.clone()), ("attempts", "${task.attempts}"), ("archived", "${task.archived}")] })
+    }
+    let states = bus_station.store.review_states(app.station)
+    for i in 0..states.len() {
+        let known = i < app.log.seen.reviews.len()
+        if known && app.log.seen.reviews[i] == states[i] { continue }
+        let review = bus_station.store.review_at(app.station, i)
+        let text = "Review \"${review.title}\" is ${states[i]}"
+        // The artifact itself is in the record of the request.
+        if !known { text.push("\n${review.preview}") }
+        if review.feedback is .Some(note) && !note.is_empty() { text.push("\n$note") }
+        app.log.add(now, .{ event: "review", agent: review.submitter.clone(), task: review.task_id.clone(), text: move text,
+            fields: [("review", review.id.clone()), ("revision", review.revision.clone()), ("status", states[i].clone())] })
+    }
+    app.log.seen.reviews = move states
+}
+
+priv fn log_lease(mut app: StationApp, now: i64, path: str, lease: bus_station.session_log.SeenLease, event: str) {
+    let until = if event == "file_reserved" || event == "file_renewed" {
+        std.time.format_rfc3339(std.time.Timestamp { ns: (lease.expires * 1_000.0).to_i64() * 1_000_000 })
+    } else { "" }
+    app.log.add(now, .{ event: event.clone(), agent: lease.owner.clone(), text: "$path ${std.text.replace(event, "file_", "")} by ${lease.owner}",
+        fields: [("path", path.clone()), ("generation", "${lease.generation}"), ("expires", move until)] })
+}
+
+priv fn log_leases(mut app: StationApp, now: i64) {
+    let seconds = now.to_f64() / 1_000_000_000.0
+    for lease in bus_station.store.all_leases(app.station) {
+        let seen = bus_station.session_log.SeenLease { owner: lease.owner.clone(), generation: lease.generation, expires: lease.expires, held: true }
+        let old = app.log.seen.leases.lookup(lease.path)
+        let same = if old is .Some(before) { before.generation == lease.generation } else { false }
+        if old is .Some(before) {
+            if same && before.expires == lease.expires && (!before.held || lease.expires > seconds) { continue }
+            // The path went to its next owner between two looks.
+            if !same && before.held { log_lease(mut app, now, lease.path, before, if before.expires > seconds { "file_released" } else { "file_expired" }) }
+        }
+        if !same { log_lease(mut app, now, lease.path, seen, "file_reserved") }
+        // A release sets the expiry to zero.
+        if lease.expires <= seconds {
+            seen.held = false
+            if !same || (old is .Some(before) && before.held) {
+                log_lease(mut app, now, lease.path, seen, if lease.expires > 0.0 { "file_expired" } else { "file_released" })
+            }
+        } else if same {
+            log_lease(mut app, now, lease.path, seen, "file_renewed")
+        }
+        app.log.seen.leases.insert(lease.path.clone(), move seen)
+    }
+}
+
+priv fn log_cards(mut app: StationApp, now: i64) needs { std.sys.Clock } {
+    let open: Set<str> = Set.new()
+    for (id, deadline) in app.approvals.waiting() {
+        let key = "$id"
+        let _ = open.insert(key.clone())
+        if app.log.seen.cards.contains(key) { continue }
+        let .Some(request) = app.approvals.request(id) else { continue }
+        let task = request.task_id.clone() ?? ""
+        app.log.add(now, .{ event: "permission_request", agent: request.agent.clone(), task: task.clone(),
+            text: "${request.tool} ${request.input.encode()}", fields: [("card", key.clone()), ("tool", request.tool.clone())] })
+        app.log.seen.cards.insert(move key, .{ agent: request.agent.clone(), task: move task, tool: request.tool.clone(), deadline_ms: deadline })
+    }
+    for id in app.log.seen.cards.keys() {
+        if open.contains(id) { continue }
+        let expired = app.log.seen.cards.lookup(id) is .Some(card) && card.deadline_ms <= monotonic_ms()
+        log_card_end(mut app, id, if expired { "expired" } else { "closed" })
+    }
+}
+
+/// The operator decided, or nobody can any more.
+priv fn log_card_end(mut app: StationApp, id: str, outcome: str) needs { std.sys.Clock } {
+    let .Some(card) = app.log.seen.cards.remove(id) else { return }
+    app.log.add(wall_ns(), .{ event: "permission_decision", agent: card.agent.clone(), task: card.task.clone(), text: "${card.tool} request $id was $outcome",
+        fields: [("card", id.clone()), ("tool", card.tool.clone()), ("decision", outcome.clone())] })
+}
+
+/// The last records of this run. `problem` says why it ended, if not on request.
+pub fn StationApp.end_log(mut app: StationApp, problem: str) needs { std.sys.Clock } {
+    app.observe()
+    let now = wall_ns()
+    for id in app.log.seen.agents.keys() {
+        if app.log.seen.agents.lookup(id) is .Some(agent) && agent.online {
+            app.log.add(now, .{ event: "agent_exit", agent: id.clone(), text: "$id left as the station stopped" })
+        }
+    }
+    app.log.add(now, .{ event: "station_stop", agent: bus_station.session_log.STATION, text: if problem.is_empty() { "Station stopped" } else { "Station stopped: $problem" } })
+}

@@ -1,0 +1,87 @@
+namespace bus_station.store
+
+test "follow-ups keep the exact task and owner" {
+    let s = routing_fixture()?
+    for (task, owner) in [("task-0", "Alpha"), ("task-1", "Beta")] {
+        let _ = original(mut s, task)?
+        let _ = assign_root(mut s, "DispatchDesk", task, owner, .None, 100.0)?
+    }
+    let before = s.history.len()
+    assert !(try operator_followup(mut s, "Alpha", "task-1", "forged", "not the operator", 100.0)).is_ok()
+    assert !(try operator_followup(mut s, "You", "not-a-task", "bad", "must not be posted", 100.0)).is_ok()
+    let long = "x".repeat(65536)
+    assert !(try operator_followup(mut s, "You", "task-0", "long", long, 100.0)).is_ok()
+    assert s.history.len() == before
+    assert s.followups.len() == 0
+    let update = operator_followup(mut s, "You", "task-0", "explicit", "also check PageDown", 100.0)?
+    assert s.history.len() == before + 3
+    assert operator_followup(mut s, "You", "task-0", "explicit", "also check PageDown", 101.0)?.seq == update.seq
+    assert s.history.len() == before + 3
+    assert !(try dispatch_operator_followup(mut s, "DispatchDesk", update.seq, "task-1", 100.0)).is_ok()
+    assert s.history[before + 1].body == "TASK UPDATE | assignment=2\nalso check PageDown"
+    assert s.history[before + 1].task_id == .Some("task-0")
+    assert s.history[before + 2].channel == pair("You", "DispatchDesk")
+
+    let inferred = publish(mut s, "You", "paragraph", "update the second task", .Some("DispatchDesk"), .Some("would-be-new"), 100.0)?
+    assert !(try dispatch_operator_followup(mut s, "Alpha", inferred.seq, "task-1", 100.0)).is_ok()
+    dispatch_operator_followup(mut s, "DispatchDesk", inferred.seq, "task-1", 100.0)?
+    assert !(try assign_root(mut s, "DispatchDesk", "would-be-new", "Alpha", .None, 100.0)).is_ok()
+    let mine = search(s, "Beta", Search { peer: .Some("DispatchDesk"), query: .Some("second task") })?
+    assert mine.messages.len() == 1
+    assert mine.messages[0].task_id == .Some("task-1")
+    assert search(s, "Beta", Search { peer: .Some("DispatchDesk"), query: .Some("PageDown") })?.messages.is_empty()
+}
+
+test "follow-ups reach the next owner after a reroute" {
+    let s = routing_fixture()?
+    let _ = original(mut s, "task")?
+    let first = assign_root(mut s, "DispatchDesk", "task", "Alpha", .None, 100.0)?
+    let _ = operator_followup(mut s, "You", "task", "one", "also test Unicode", 100.0)?
+    let ret = return_task(mut s, "Alpha", "task", first.seq, "wrong scope", 100.0)?
+    assert !(try operator_followup(mut s, "You", "task", "two", "not to a retired owner", 100.0)).is_ok()
+    let second = assign_root(mut s, "DispatchDesk", "task", "Beta", ret.event_seq, 100.0)?
+    let page = read(s, "Beta", .Some("DispatchDesk"), 10)?
+    assert page.messages.len() == 2
+    assert page.messages[0].seq == second.seq
+    assert page.messages[1].body == "TASK UPDATE | assignment=${second.seq}\nalso test Unicode"
+    assert s.history[s.history.len() - 1].body == "REROUTE | Alpha → Beta | retry 1/2"
+}
+
+test "follow-ups attached during a dispatch leave the queue acknowledgeable" {
+    let s = routing_fixture()?
+    let root = original(mut s, "task")?
+    let _ = assign_root(mut s, "DispatchDesk", "task", "Alpha", .None, 100.0)?
+    let update = publish(mut s, "You", "more", "one more thing", .Some("DispatchDesk"), .Some("new"), 100.0)?
+    dispatch_operator_followup(mut s, "DispatchDesk", update.seq, "task", 100.0)?
+    assert !(try operator_ack_dispatch(mut s, update.seq)).is_ok()
+    operator_ack_dispatch(mut s, root.seq)?
+    operator_ack_dispatch(mut s, update.seq)?
+    assert operator_next_dispatch(s)?.is_none()
+}
+
+test "a completion retires earlier questions even after the task reopens" {
+    let s = routing_fixture()?
+    let _ = original(mut s, "a")?
+    let _ = assign_root(mut s, "DispatchDesk", "a", "Alpha", .None, 100.0)?
+    let question = ask_operator(mut s, "Alpha", "a", "q1", "Which plan?", ["A", "B"], 100.0)?
+    let card = forward_private(mut s, "DispatchDesk", question.seq, "You", .None, 100.0)?
+    let _ = publish(mut s, "Alpha", "done", "DONE | shipped", .Some("DispatchDesk"), .Some("a"), 100.0)?
+    let _ = operator_followup(mut s, "You", "a", "more", "One more change", 100.0)?
+    assert operator_tasks(s, "You")?[0].status == "started"
+    assert operator_questions(s, "You")?.is_empty()
+    assert !(try operator_choose_question(mut s, "You", card.seq, "late", "A", 100.0)).is_ok()
+}
+
+test "an operator follow-up expires an approved manager spec" {
+    let s = routing_fixture()?
+    let manager = allocate_child(mut s, "DispatchDesk", "manager", "root", "a", 100.0)?
+    let _ = original(mut s, "a")?
+    let _ = assign_root(mut s, "DispatchDesk", "a", manager, .None, 100.0)?
+    record_managed_launch(mut s, "DispatchDesk", manager, "a")?
+    let _ = request_review(mut s, manager, "a", "Plan", "r1", "planning data", REVIEW_A, 100.0, true)?
+    decide_review(mut s, "You", REVIEW_A, "r1", true, "", 100.0)?
+    let spec = ApprovedSpec { review_id: REVIEW_A, revision: "r1" }
+    assert check_manager_delegation(s, manager, "a", .Some(spec.clone()))?
+    let _ = operator_followup(mut s, "You", "a", "more", "Change the scope", 100.0)?
+    assert !(try check_manager_delegation(s, manager, "a", .Some(spec.clone()))).is_ok()
+}

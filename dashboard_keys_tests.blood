@@ -1,0 +1,96 @@
+namespace bus_station.dashboard_keys
+
+priv fn bytes(text: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(text)) }
+
+priv fn decode(text: str) -> Vec<Key> {
+    let decoder = Decoder.new()
+    decoder.feed(bytes(text))
+}
+
+test "plain bytes and control letters are keys" {
+    assert decode("q\r\t\x7f") == [
+        Key { code: .Char(113) }, Key { code: .Enter }, Key { code: .Tab }, Key { code: .Backspace },
+    ]
+    assert decode("\x03") == [Key { code: .Char(99), ctrl: true }]
+}
+
+test "arrows arrive in both terminal modes and split across reads" {
+    assert decode("\x1b[A\x1bOB") == [Key { code: .Up }, Key { code: .Down }]
+    assert decode("\x1b[5~\x1b[1;5F") == [Key { code: .PageUp }, Key { code: .End, ctrl: true }]
+    let decoder = Decoder.new()
+    assert decoder.feed(bytes("\x1b")).is_empty()
+    assert decoder.waiting()
+    assert decoder.feed(bytes("[")).is_empty()
+    assert !decoder.waiting()
+    assert decoder.feed(bytes("B")) == [Key { code: .Down }]
+}
+
+test "Esc alone is a key only once nothing follows it" {
+    let decoder = Decoder.new()
+    assert decoder.finish_escape().is_none()
+    assert decoder.feed(bytes("\x1b")).is_empty()
+    assert decoder.finish_escape() == .Some(Key { code: .Esc })
+    assert !decoder.waiting()
+    assert decode("\x1bq") == [Key { code: .Char(113), alt: true }]
+    assert decode("\x1b\x1b") == [Key { code: .Esc }]
+}
+
+test "kitty reports carry modifiers and drop releases" {
+    assert decode("\x1b[27u") == [Key { code: .Esc }]
+    assert decode("\x1b[99;5u") == [Key { code: .Char(99), ctrl: true }]
+    assert decode("\x1b[120;10u") == [Key { code: .Char(120), shift: true, command: true }]
+    assert decode("\x1b[120;10:3u").is_empty()
+}
+
+test "unknown and oversized sequences leave no stray keys" {
+    assert decode("\x1b[201~\x1b[?1;2c\x1b[99999999999999999999999u").is_empty()
+    assert decode("\x1b[${"1".repeat(500)}~").is_empty()
+    assert decode("\x1b[;u\x1b[u").is_empty()
+}
+
+test "Return and Shift+Return are distinct across terminal encodings" {
+    let shifted = Key { code: .Enter, shift: true }
+    assert decode("\r\x1b[13u") == [Key { code: .Enter }, Key { code: .Enter }]
+    assert decode("\n\x1b[13;2u\x1b[27;2;13~") == [shifted, shifted, shifted]
+    assert decode("\x1b[13;2:3u").is_empty()
+}
+
+test "a paste is one text and never keys" {
+    let decoder = Decoder.new()
+    assert decoder.read(bytes("\x1b[200~a\r\nb\tc\rd\x1b[3")).is_empty()
+    assert decoder.pasting()
+    assert decoder.read(bytes("m\x03\x1b[201~q")) == [
+        .Paste { text: "a\nbc\nd[3m" }, .Key { key: Key { code: .Char(113) } },
+    ]
+    assert decoder.read(bytes("\x1b[200~${"é".repeat(5000)}")).is_empty()
+    let .Some(.Paste { text }) = decoder.finish_paste() else { fail std.NotFound {} }
+    assert text == "é".repeat(4000)
+    assert decoder.finish_paste().is_none()
+}
+
+test "clicks and the wheel carry their cell and split characters are whole" {
+    assert read_all("\x1b[<0;5;2M\x1b[<32;6;3M\x1b[<0;5;2m\x1b[<2;5;2m\x1b[<64;1;1M\x1b[<65;9;1M\x1b[<2;1;1M\x1b[<0;0;1M") == [
+        .Click { x: 4, y: 1 }, .Drag { x: 5, y: 2 }, .Release { x: 4, y: 1 }, .Wheel { up: true, x: 0 }, .Wheel { up: false, x: 8 },
+    ]
+    let decoder = Decoder.new()
+    let whole = bytes("💡")
+    let first = std.bytes.Bytes.new()
+    let second = std.bytes.Bytes.new()
+    for i in 0..4 { if i < 2 { first.push_byte(whole.byte(i)) } else { second.push_byte(whole.byte(i)) } }
+    assert decoder.read(first).is_empty()
+    assert decoder.read(second) == [.Key { key: Key { code: .Char(0x1f4a1) } }]
+}
+
+priv fn read_all(text: str) -> Vec<Input> {
+    let decoder = Decoder.new()
+    decoder.read(bytes(text))
+}
+
+test "an abandoned paste keeps its text without the partial end marker" {
+    let decoder = Decoder.new()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("\x1b[200~lost\rend\x1b[20")
+    assert decoder.read(bytes).is_empty() && decoder.pasting()
+    let .Some(.Paste { text }) = decoder.finish_paste() else { assert false; return }
+    assert text == "lost\nend" && !decoder.pasting()
+}

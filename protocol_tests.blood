@@ -1,0 +1,81 @@
+namespace bus_station.protocol
+
+priv fn post_session(mut app: StationApp, ms: u64, body: str, token: Option<str> = .None) -> bus_station.transport.Action {
+    let headers: Vec<bus_station.transport.Header> = [
+        bus_station.transport.Header { name: "content-type", value: "application/json" },
+        bus_station.transport.Header { name: "accept", value: "application/json, text/event-stream" },
+    ]
+    if token is .Some(id) { headers.push(bus_station.transport.Header { name: "mcp-session-id", value: id.clone() }) }
+    bus_station.transport.App.dispatch(mut app, peer(1), bus_station.transport.Request {
+        method: "POST", target: "/mcp/orchestrator/Alpha", headers: move headers, body: body.clone(),
+    }, at(ms))
+}
+
+priv const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"},\"capabilities\":{}}}"
+
+priv fn open_session(mut app: StationApp, ms: u64) -> u16 {
+    let action = post_session(mut app, ms, HELLO)
+    if action is .Reply(reply) { reply.status } else { 0 }
+}
+
+priv fn fill_sessions(mut app: StationApp, count: u64, used: u64) fails { mcp.Error } {
+    for i in 0..count {
+        let session = mcp.Session.new(mcp.Session.Config.new("test", "1"), mcp.Catalog.new(mcp.Catalog.Spec { tools: [] })?)?
+        app.sessions.insert("idle-$used-$i", Session { role: "worker", agent: "Idle", used, hello: "", mcp: move session })
+    }
+}
+
+test "sessions idle for five minutes make room only at the limit" {
+    let app = StationApp.new("guide", "station", "session")
+    assert open_session(mut app, 900_000) == 200
+    assert open_session(mut app, 900_000) == 200
+    // Long idle sessions stay while there is room.
+    fill_sessions(mut app, 1021, 5)?
+    assert open_session(mut app, 900_000) == 200
+    assert app.sessions.len() == 1024
+    assert open_session(mut app, 900_000) == 200
+    assert app.sessions.len() == 4
+    fill_sessions(mut app, 1020, 900_000)?
+    assert open_session(mut app, 1_199_999) == 503
+
+    // Use and an outstanding wait both keep a session.
+    let ready = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    assert post_session(mut app, 900_000, ready, .Some("session-1")) is .Reply(_)
+    assert post_session(mut app, 900_000, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_messages\",\"arguments\":{\"timeout_ms\":30000}}}", .Some("session-1")) is .Stream
+    assert post_session(mut app, 1_000_000, ready, .Some("session-2")) is .Reply(_)
+    assert open_session(mut app, 1_200_000) == 200
+    assert app.sessions.len() == 3
+    assert app.sessions.contains("session-1")
+    assert app.sessions.contains("session-2")
+    // The end of the wait starts a new idle period.
+    assert bus_station.transport.App.tick(mut app, at(1_200_000)).len() == 1
+    let .Some(kept) = app.sessions.remove("session-1") else { assert false; return }
+    assert kept.used == 1_200_000
+}
+
+priv fn ask_call(mut app: StationApp, token: str, request: str, task: str, choices: str) -> str {
+    let action = post_session(mut app, 5, "{\"jsonrpc\":\"2.0\",\"id\":\"$request\",\"method\":\"tools/call\",\"params\":{\"name\":\"ask_operator\",\"arguments\":{\"request_id\":\"$request\",\"task_id\":\"$task\",\"question\":\"Which plan?\",\"choices\":$choices}}}", .Some(token.clone()))
+    if action is .Reply(reply) { reply.body.clone() } else { "" }
+}
+
+test "agents ask the operator over MCP only for their assigned task" {
+    let app = StationApp.new("guide", "station", "session")
+    for (id, role) in [("You", "operator"), ("DispatchDesk", "dispatcher"), ("Alpha", "orchestrator"), ("Beta", "orchestrator")] {
+        bus_station.store.register(mut app.station, id, role, 100.0)?
+    }
+    for (task, owner) in [("mine", "Alpha"), ("other", "Beta")] {
+        let root = bus_station.store.publish(mut app.station, "You", "root-$task", "Work", .Some("DispatchDesk"), .Some(task.clone()), 100.0)?
+        let _ = bus_station.store.forward_private(mut app.station, "DispatchDesk", root.seq, owner, .None, 100.0)?
+    }
+    assert open_session(mut app, 5) == 200
+    let token = "session-1"
+    let _ = post_session(mut app, 5, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", .Some(token.clone()))
+    assert ask_call(mut app, token, "foreign", "other", "[\"A\",\"B\"]").contains("ask_operator requires an assigned operator task in your scope")
+    assert ask_call(mut app, token, "one", "mine", "[\"A\"]").contains("provide 2–5 response options")
+    assert ask_call(mut app, token, "six", "mine", "[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\"]").contains("provide 2–5 response options")
+    assert ask_call(mut app, token, "text", "mine", "\"A or B\"").contains("invalid tool arguments")
+    assert ask_call(mut app, token, "q", "mine", "[\"A\",\"B\"]").contains("\"body\":\"QUESTION | Which plan?\"")
+    assert ask_call(mut app, token, "q", "mine", "[\"A\",\"C\"]").contains("question idempotency conflict")
+    assert bus_station.store.is_structured_operator_question(app.station, "DispatchDesk", 5)
+    assert !bus_station.store.is_structured_operator_question(app.station, "DispatchDesk", 4)
+}

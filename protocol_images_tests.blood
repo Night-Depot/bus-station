@@ -1,0 +1,27 @@
+namespace bus_station.protocol
+
+test "image stays with its operator request and follows the assigned task" {
+    let app = StationApp.new("guide", "station", "session")
+    bus_station.store.start_operator_chat(mut app.station, 1.0)?
+    bus_station.store.register(mut app.station, "Manager", "manager", 1.0)?
+    bus_station.store.register(mut app.station, "Alpha", "orchestrator", 1.0)?
+    app.operator_submit_image("Inspect this", .None, ["fixture-image", "second-image"], 1.0)?
+    let .Some(source) = bus_station.store.operator_next_dispatch(app.station)? else {
+        assert false
+        return
+    }
+    assert source.body == "Inspect this\n[image] [image2]"
+    assert turn_image(app, DISPATCHER, "dispatcher", source) == ["fixture-image", "second-image"]
+    let entry = bus_station.store.forward_private(mut app.station, DISPATCHER, source.seq, "Manager", .None, 1.0)?
+    assert turn_image(app, "Manager", "manager", entry) == ["fixture-image", "second-image"]
+    assert turn_image(app, "Manager", "worker", entry) == []
+    assert turn_image(app, "Alpha", "orchestrator", entry) == []
+    app.operator_submit_image("Updated screenshot", source.task_id, ["new-image"], 2.0)?
+    let sent = bus_station.store.search(app.station, "Manager",
+        bus_station.store.Search { sender: .Some(DISPATCHER), peer: .Some(DISPATCHER), limit: 1 })?
+    assert sent.messages.len() == 1
+    assert turn_image(app, "Manager", "manager", sent.messages[0]) == ["new-image"]
+    let saved = app.save().restore()?
+    assert turn_image(saved, "Manager", "manager", entry) == ["fixture-image", "second-image"]
+    assert !std.json.encode(saved.snapshot(2.0, 20)?).contains("fixture-image")
+}

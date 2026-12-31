@@ -1,0 +1,118 @@
+// Display-only model suggestions. Never authoritative for routing or references.
+namespace bus_station.store
+
+@derive(std.Json)
+priv struct SemanticTitle {
+    assignment_seq: u64
+    title: Option<str>
+    attempts: u64
+    applied: u64
+    last_turn: u64
+}
+
+/// What a summary model may see. It holds no chat transcript.
+@derive(std.Json)
+pub struct TaskTitleContext {
+    pub operator_request: Option<str>
+    pub operator_updates: Vec<str>
+    pub previous_title: Option<str>
+    pub owner_update: str
+}
+
+@derive(std.Json)
+pub struct TaskTitleJob {
+    priv task: str
+    priv assignment_seq: u64
+    priv followup_seq: u64
+    priv pass: u64
+    pub context: TaskTitleContext
+}
+
+pub fn TaskTitleJob.task(job: TaskTitleJob) -> str { job.task.clone() }
+
+priv fn title_for_current_assignment(s: Station, route: Route) -> Option<str> {
+    let .Some(row) = s.semantic_titles.lookup(route.task_id) else { return .None }
+    if row.assignment_seq == route.assignment_seq { row.title.clone() } else { .None }
+}
+
+/// A best-effort initial suggestion supplied by the existing routing decision.
+pub fn set_initial_semantic_title(mut s: Station, dispatcher: str, task: str, candidate: str) -> bool {
+    let .Some(title) = semantic_title(candidate) else { return false }
+    let .Some(route) = s.routes.lookup(task) else { return false }
+    if route.dispatcher != dispatcher || !registered(s, dispatcher, "dispatcher") {
+        return false
+    }
+    let row = s.semantic_titles.lookup(task) ?? SemanticTitle {
+        assignment_seq: route.assignment_seq, title: .None, attempts: 0, applied: 0, last_turn: 0,
+    }
+    if row.assignment_seq != route.assignment_seq || row.title.is_some() {
+        return false
+    }
+    row.title = .Some(move title)
+    s.semantic_titles.insert(task.clone(), move row)
+    true
+}
+
+/// Claim one of two refinement attempts, only for a delivered turn on the
+/// current managed root assignment.
+pub fn reserve_task_title_job(mut s: Station, id: str, incoming: Message, owner_excerpt: str)
+    -> Option<TaskTitleJob> {
+    let .Some(task) = incoming.task_id else { return .None }
+    let .Some(excerpt) = title_excerpt(owner_excerpt) else { return .None }
+    let .Some(route) = s.routes.lookup(task) else { return .None }
+    let .Some(launch) = s.launches.lookup(id) else { return .None }
+    let .Some(turn) = (try message_at(s, incoming.seq)).ok() else { return .None }
+    let .Some(original) = (try message_at(s, route.original_seq)).ok() else { return .None }
+    if launch.root != .Some(task.clone()) || !route_owned_by(route, id) ||
+        !(active(route) || route.status == .Done) {
+        return .None
+    }
+    if turn.task_id != .Some(task.clone()) || turn.sender == id || turn.channel != pair(id, turn.sender) ||
+        turn.seq < route.assignment_seq || turn.request_id.starts_with("task-status-") {
+        return .None
+    }
+    let row = SemanticTitle {
+        assignment_seq: route.assignment_seq, title: .None, attempts: 0, applied: 0, last_turn: 0,
+    }
+    if s.semantic_titles.lookup(task) is .Some(known) && known.assignment_seq == route.assignment_seq {
+        if known.attempts >= 2 || known.last_turn >= turn.seq {
+            return .None
+        }
+        row = known.clone()
+    }
+    row.attempts += 1
+    row.last_turn = turn.seq
+    let seqs = followup_seqs(s, task)
+    let updates: Vec<str> = []
+    for index in (if seqs.len() > 3 { seqs.len() - 3 } else { 0 })..seqs.len() {
+        if title_excerpt(s.history[seqs[index] - 1].body) is .Some(text) {
+            updates.push(text.clone())
+        }
+    }
+    let job = TaskTitleJob {
+        task: task.clone(), assignment_seq: route.assignment_seq, followup_seq: recent_amendment(s, task),
+        pass: row.attempts, context: TaskTitleContext {
+            operator_request: title_excerpt(original.body), operator_updates: move updates,
+            previous_title: row.title.clone(), owner_update: move excerpt,
+        },
+    }
+    s.semantic_titles.insert(task.clone(), move row)
+    .Some(move job)
+}
+
+/// Old owner replies or out-of-order results cannot overwrite a new title.
+pub fn apply_task_title_job(mut s: Station, id: str, job: TaskTitleJob, candidate: str) -> bool {
+    let .Some(title) = semantic_title(candidate) else { return false }
+    let .Some(route) = s.routes.lookup(job.task) else { return false }
+    let .Some(row) = s.semantic_titles.lookup(job.task) else { return false }
+    if recent_amendment(s, job.task) != job.followup_seq ||
+        !route_owned_by(route, id) || !(active(route) || route.status == .Done) ||
+        route.assignment_seq != job.assignment_seq || row.assignment_seq != job.assignment_seq ||
+        row.applied >= job.pass || row.attempts < job.pass {
+        return false
+    }
+    row.title = .Some(move title)
+    row.applied = job.pass
+    s.semantic_titles.insert(job.task.clone(), move row)
+    true
+}

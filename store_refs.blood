@@ -1,0 +1,139 @@
+// Links to public issues and pull requests that messages of a task name. They
+// are read from the text alone: nothing is fetched. References are metadata, never authorization to read a tracker, change files, or route work.
+namespace bus_station.store
+
+priv const MAX_REFERENCE_URLS: u64 = 64
+priv const MAX_NUMBER: u64 = 9223372036854775807
+
+@derive(std.Json)
+priv struct StoredReference {
+    reference: TaskReference
+    source_seq: u64
+}
+
+priv fn is_slug(part: str) -> bool {
+    if part.is_empty() || part.len() > 128 || part == "." || part == ".." {
+        return false
+    }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+/// Read a canonical issue or pull request address of this provider.
+priv fn parse_reference(url: std.url.Url, provider: str) -> Option<TaskReference> {
+    if url.scheme != "https" || url.host.is_empty() || !url.userinfo.is_empty() {
+        return .None
+    }
+    let path = trim_end_by(url.path, { ch => ch == '/' })
+    let parts = (std.text.strip_prefix(path, "/") ?? "").split("/")
+    let tail: u64 = if provider == "gitlab" { 3 } else { 2 }
+    if parts.len() < tail + 2 || parts.len() > tail + 8 || (provider != "gitlab" && parts.len() != 4) ||
+        (provider == "gitlab" && parts[parts.len() - 3] != "-") {
+        return .None
+    }
+    let pull = if provider == "gitlab" { "merge_requests" } else { "pull" }
+    let what = parts[parts.len() - 2].clone()
+    if what != "issues" && what != pull {
+        return .None
+    }
+    let repo = parts.slice(0, parts.len() - tail)
+    for part in repo {
+        if !is_slug(part) {
+            return .None
+        }
+    }
+    let digits = parts[parts.len() - 1].clone()
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) {
+            return .None
+        }
+    }
+    let number = std.num.parse_u64(digits) ?? 0
+    if number == 0 || number > MAX_NUMBER {
+        return .None
+    }
+    .Some(TaskReference {
+        provider: provider.clone(), origin: url.origin(),
+        repo: std.text.ascii_lower_str(std.text.join(repo, "/")),
+        kind: if what == "issues" { "issue" } else { "pull_request" }, number,
+    })
+}
+
+priv fn public_reference(url: std.url.Url) -> Option<TaskReference> {
+    if url.port.is_some() {
+        return .None
+    }
+    match url.host {
+        "github.com" => parse_reference(url, "github"),
+        "gitlab.com" => parse_reference(url, "gitlab"),
+        _ => .None,
+    }
+}
+
+priv fn message_urls(body: str) -> Vec<std.url.Url> {
+    let found: Vec<std.url.Url> = []
+    for word in split_at(body, { ch => std.text.is_whitespace(ch) || in_set(ch, "<>()\"'`") }) {
+        if (try std.url.parse(word.trim_matches("[],.;!?"))) is .Ok(url) {
+            found.push(url.clone())
+            if found.len() == MAX_REFERENCE_URLS {
+                break
+            }
+        }
+    }
+    found
+}
+
+/// Keep each reference once, with at most 4 issues and 8 pull requests.
+priv fn add_reference(mut s: Station, task: str, reference: TaskReference, source_seq: u64) {
+    let rows = s.references.lookup(task) ?? []
+    let same_kind: u64 = 0
+    for row in rows {
+        if row.reference == reference {
+            return
+        }
+        if row.reference.kind == reference.kind {
+            same_kind += 1
+        }
+    }
+    if same_kind < (if reference.kind == "issue" { 4 } else { 8 }) {
+        rows.push(StoredReference { reference: reference.clone(), source_seq })
+        s.references.insert(task.clone(), move rows)
+    }
+}
+
+priv fn record_operator_refs(mut s: Station, task: str, original: Message) {
+    for url in message_urls(original.body) {
+        if public_reference(url) is .Some(item) {
+            add_reference(mut s, task, item, original.seq)
+        }
+    }
+}
+
+/// Pull requests that the current owner reports to its Dispatcher.
+priv fn record_owner_prs(mut s: Station, msg: Message, peer: Option<str>) {
+    let .Some(task) = msg.task_id else { return }
+    let .Some(route) = s.routes.lookup(task) else { return }
+    if !msg.body.contains("https://") || peer != .Some(route.dispatcher.clone()) ||
+        !route_owned_by(route, msg.sender) || route.assignment_seq >= msg.seq ||
+        !(active(route) || route.status == .Done) {
+        return
+    }
+    for url in message_urls(msg.body) {
+        if public_reference(url) is .Some(reference) && reference.kind == "pull_request" {
+            add_reference(mut s, task, reference, msg.seq)
+        }
+    }
+}
+
+/// Issues first, then in the order of the messages that named them.
+priv fn task_references(s: Station, task: str) -> Vec<TaskReference> {
+    let rows = s.references.lookup(task) ?? []
+    rows.sort_by_key { row => (row.reference.kind.clone(), row.source_seq,
+        "${row.reference.provider} ${row.reference.origin} ${row.reference.repo}", row.reference.number) }
+    [row.reference.clone() for row in rows]
+}

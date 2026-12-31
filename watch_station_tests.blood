@@ -1,0 +1,29 @@
+namespace bus_station
+
+priv fn haiku_models() -> bus_station.model_config.Settings { bus_station.model_config.Settings.haiku() }
+
+priv fn oversized(letter: str) -> str { letter.repeat(70000) }
+
+priv fn typed(text: str) -> bus_station.dashboard_keys.Input {
+    .Paste { text: text.clone() }
+}
+
+test "messages the station refuses return to the draft in order" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = bus_station.protocol.StationApp.new("guide", "station", "session")
+        let supervisor = bus_station.protocol.Coordinator.start(mut app, "/", haiku_models(), 1)?
+        defer { bus_station.protocol.Coordinator.close(move supervisor) }
+        let screen = bus_station.dashboard.Screen.new(true, "127.0.0.1:1", bus_station.protocol.StationApp.new("", "s", "p").model_settings(), false, 1)
+        screen.input([typed("sent"), .Key { key: .{ code: .Enter } }, typed("kept")], 0)
+        assert !apply_events(mut app, mut screen, 1000.0)
+        assert screen.draft.text == "kept"
+        let chat = app.operator_snapshot(1000.0, 10)?.chat
+        assert chat.len() == 1 && chat[0].body == "sent"
+        // The screen limits typing, so only a restored draft can be too long.
+        screen.draft = bus_station.dashboard.Draft.new(oversized("a"))
+        screen.input([.Key { key: .{ code: .Enter } }, typed("later")], 0)
+        assert !apply_events(mut app, mut screen, 1000.0)
+        assert screen.draft.text == "${oversized("a")}\nlater"
+        assert app.operator_snapshot(1000.0, 10)?.chat.len() == 1
+    }
+}

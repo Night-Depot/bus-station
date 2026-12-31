@@ -1,0 +1,132 @@
+/// Child processes that stay with the station when `--watch` replaces its
+/// program in place: the process ID stays the same, so they remain its children,
+/// and the pipe with their output stays open.
+namespace bus_station.carried
+
+/// What starting, reading and stopping these children takes.
+pub bundle Children = { std.sys.Process, std.sys.ProcSys, std.os.Libc }
+
+/// What the next program needs to go on with a child.
+@derive(std.Json)
+pub struct Carried {
+    pub pid: i32,
+    pub output: i32,
+    /// -1 when only one output is read.
+    pub errors: i32 = -1,
+}
+
+pub linear struct Child {
+    priv pid: i32,
+    priv output: i32,
+    priv errors: i32,
+}
+
+/// Which stream of the child goes to the pipe.
+@derive(Eq)
+pub enum Output { Stdout, Stderr }
+
+priv fn open_pipe() -> std.sys.PipePair needs { Children } fails { std.sys.IoError } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    try {
+        std.sys.ProcSys.pipe(mut ends)?
+        std.sys.close_on_exec(ends.read)?
+        std.sys.close_on_exec(ends.write)?
+    } catch {
+        std.os.Errno { code } => {
+            std.sys.close_raw(ends.read)
+            std.sys.close_raw(ends.write)
+            fail std.sys.io_of(code, "pipe")
+        },
+    }
+    ends
+}
+
+/// Start `cmd` with both outputs on pipes.
+pub fn spawn_both(cmd: std.sys.Command, move options: std.sys.SpawnOptions) -> Child needs { Children } fails { std.sys.IoError } {
+    let ends = open_pipe()?
+    defer { std.sys.close_raw(ends.write) }
+    errdefer { std.sys.close_raw(ends.read) }
+    options.stderr = .File { path: "/dev/fd/${ends.write}" }
+    let (child, output) = spawn(cmd, move options, .Stdout)?
+    let kept = Child.of(move child, output)
+    kept.errors = ends.read
+    kept
+}
+
+/// Start `cmd` in a process group of its own, with one output on a pipe that
+/// `spawn` names as a file. `options` say the rest.
+pub fn spawn(cmd: std.sys.Command, move options: std.sys.SpawnOptions, output: Output) -> (std.sys.IoChild, i32)
+    needs { Children } fails { std.sys.IoError } {
+    let ends = open_pipe()?
+    defer { std.sys.close_raw(ends.write) }
+    errdefer { std.sys.close_raw(ends.read) }
+    let pipe: std.sys.Stream = .File { path: "/dev/fd/${ends.write}" }
+    if output == .Stdout { options.stdout = move pipe } else { options.stderr = move pipe }
+    options.own_group = true
+    options.reset_sigpipe = true
+    (std.sys.spawn_io(cmd, options)?, ends.read)
+}
+
+/// Keep a spawned child only as its process and that pipe.
+pub fn Child.of(move child: std.sys.IoChild, output: i32) -> Child needs { Children } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => Child { pid: pid.to_i32(), output, errors: -1 },
+        // Only Windows can refuse.
+        .Err(refused) => {
+            let std.sys.IoDetachError { child: kept, .. } = move refused
+            std.sys.IoChild.abort(move kept)
+            Child { pid: 0, output, errors: -1 }
+        },
+    }
+}
+
+pub fn Child.describe(child: Child) -> Carried { Carried { pid: child.pid, output: child.output, errors: child.errors } }
+
+/// Go on with a child of the program that this one replaced.
+pub fn Child.adopt(carried: Carried) -> Child needs { std.os.Libc } {
+    std.sys.close_on_exec(carried.output) ?? ()
+    if carried.errors >= 0 { std.sys.close_on_exec(carried.errors) ?? () }
+    Child { pid: carried.pid, output: carried.output, errors: carried.errors }
+}
+
+/// How the child ended. It is reaped only by `abort`, so its process group
+/// cannot be reused before that.
+pub fn Child.try_wait(child: Child) -> Option<std.sys.Exit> needs { Children } fails { std.sys.IoError } {
+    std.sys.peek_child_exit(child.pid)?
+}
+
+/// Read what the pipe holds. 0 is the end; nothing in time fails `TimedOut`.
+pub fn Child.read_within(child: Child, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    std.sys.read_fd_within(child.output, "child", mut into, timeout_ns, false)?
+}
+
+/// The same for its errors, when `spawn_both` started it.
+pub fn Child.read_errors_within(child: Child, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    std.sys.read_fd_within(child.errors, "child", mut into, timeout_ns, false)?
+}
+
+/// Stop the child and everything left in its process group, and reap it.
+pub fn Child.abort(move child: Child) needs { Children } {
+    let Child { pid, output, errors } = child
+    std.sys.close_raw(output)
+    if errors >= 0 { std.sys.close_raw(errors) }
+    if pid <= 0 { return }
+    let _ = std.sys.ProcSys.kill(-pid, 9)
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        match try std.sys.ProcSys.wait(pid, mut status, 0) {
+            .Err(problem) if problem.code == std.os.EINTR => continue,
+            _ => return,
+        }
+    }
+}
+
+/// Its pipes, for `keep`.
+pub fn Carried.pipes(carried: Carried) -> Vec<i32> {
+    if carried.errors >= 0 { [carried.output, carried.errors] } else { [carried.output] }
+}
+
+/// Let the next program inherit a descriptor.
+pub fn keep(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, 0)?
+}

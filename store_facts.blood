@@ -1,0 +1,53 @@
+/// Views of the state for the session log, which compares them step by step.
+/// Nothing here changes the station.
+namespace bus_station.store
+
+pub struct AgentFact {
+    pub row: ResponsibilityRow
+    pub archived: bool
+}
+
+pub struct TaskFact {
+    pub id: str
+    pub owner: str
+    pub status: str
+    pub attempts: u64
+    pub archived: bool
+}
+
+pub fn history_after(s: Station, seq: u64) -> Vec<Message> {
+    s.history.slice(std.num.min(seq, s.history.len()), s.history.len())
+}
+
+pub fn agent_facts(s: Station, now: f64) -> Vec<AgentFact> {
+    let facts: Vec<AgentFact> = []
+    for row in responsibility_directory(s, now) {
+        facts.push(AgentFact { row: row.clone(), archived: s.archived_agents.contains(row.id) })
+    }
+    facts
+}
+
+/// The last lease of every path, also when it is released or expired.
+pub fn all_leases(s: Station) -> Vec<Lease> { s.bays.values() }
+
+pub fn task_facts(s: Station) -> Vec<TaskFact> {
+    let facts: Vec<TaskFact> = []
+    for route in s.routes.values_view() {
+        facts.push(TaskFact {
+            id: route.task_id.clone(), owner: route.owner.clone() ?? "", status: route_status(route.status),
+            attempts: route.attempts, archived: s.archived_tasks.contains(route.task_id),
+        })
+    }
+    facts
+}
+
+/// The status of every review in the order of their requests.
+pub fn review_states(s: Station) -> Vec<str> {
+    let states: Vec<str> = []
+    for item in s.reviews {
+        states.push(if item.review.status == "pending" && !decidable(s, item) { "stale" } else { item.review.status.clone() })
+    }
+    states
+}
+
+pub fn review_at(s: Station, index: u64) -> Review { s.reviews[index].review.clone() }

@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bus_station
+/build/
+__pycache__/
+/.worktrees/
+/.handoff/

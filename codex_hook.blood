@@ -1,0 +1,105 @@
+/// The permission hook of Codex agents. Codex has no prompt host, so its hook
+/// takes each request to the station and prints the operator's decision.
+namespace bus_station.codex_hook
+
+pub const TOKEN_VARIABLE: str = "BUS_STATION_APPROVAL_TOKEN"
+priv const LOOKUP_NS: u64 = 5_000_000_000
+
+/// A TOML string on one line. It escapes like JSON, and DEL as well.
+priv fn toml(text: str) -> str {
+    std.json.encode(text).replace("\u{7F}", "\\u007F")
+}
+
+/// Exit 2 denies only with a reason on stderr. The station gives up after an
+/// hour, then curl, then Codex. No backslash: the operator's shell reads this
+/// first, and shells differ in how they treat one inside quotes.
+priv fn hook_command(port: u16) -> str {
+    let script = "answer=$$(/usr/bin/curl -q -fs --noproxy \"*\" --max-time 3800 -H \"Content-Type: application/json\" --data-binary @- \"http://127.0.0.1:$port/approval/$$${TOKEN_VARIABLE}/codex\") && answer=$$(printf %s \"$$answer\" | /usr/bin/sed -n \"/^data: /{s///p;q;}\") && [ -n \"$$answer\" ] && printf %s \"$$answer\" && exit 0; echo \"The operator could not be asked, so this was denied.\" >&2; exit 2"
+    "/bin/sh -c ${std.os.shell_quote(script)}"
+}
+
+priv fn hook_setting(port: u16) -> str {
+    "hooks.PermissionRequest=[{matcher=\"Bash|apply_patch|write_stdin|request_permissions\",hooks=[{type=\"command\",command=${toml(hook_command(port))},timeout=3900}]}]"
+}
+
+priv fn trust_setting(key: str, hash: str) -> str {
+    "hooks.state={${toml(key)}={trusted_hash=${toml(hash)}}}"
+}
+
+/// Key and hash of our own hook in the answer to `hooks/list`.
+priv fn listed_hook(answer: std.json.Value) -> Option<(str, str)> {
+    let folders = bus_station.model_config.inside(answer, ["result", "data"])
+    for i in 0..folders.len() {
+        let hooks = (folders.at(i) ?? .Null).get("hooks") ?? .Null
+        for j in 0..hooks.len() {
+            let hook = hooks.at(j) ?? .Null
+            if (hook.get("source") ?? .Null).as_str() != .Some("sessionFlags") ||
+                (hook.get("eventName") ?? .Null).as_str() != .Some("permissionRequest") { continue }
+            if (hook.get("key") ?? .Null).as_str() is .Some(key) && (hook.get("currentHash") ?? .Null).as_str() is .Some(hash) {
+                return .Some((key.clone(), hash.clone()))
+            }
+        }
+    }
+    .None
+}
+
+/// Codex runs a hook only with its accepted hash, which the local app-server
+/// reports without a user turn.
+pub linear struct Lookup {
+    priv child: std.sys.IoChild,
+    priv output: std.bytes.Bytes,
+    priv at: u64,
+    priv root: str,
+    priv setting: str,
+    priv deadline: u64,
+}
+
+pub enum Found {
+    Waiting,
+    // The arguments that give a Codex run the trusted hook.
+    Trusted(Vec<str>),
+    Unavailable,
+}
+
+pub fn Lookup.start(executable: str, root: str, port: u16, now: u64) -> Option<Lookup> needs { std.sys.Process } {
+    let setting = hook_setting(port)
+    let cmd = std.sys.command(executable)
+    cmd.cwd = root.clone()
+    cmd.args = ["app-server", "--listen", "stdio://", "-c", setting.clone()]
+    match bus_station.model_config.open_conversation(cmd, bus_station.model_config.codex_initialize()) {
+        .Some(child) => .Some(Lookup {
+            child: move child, output: std.bytes.Bytes.new(), at: 0, root: root.clone(), setting: move setting, deadline: now + LOOKUP_NS,
+        }),
+        .None => .None,
+    }
+}
+
+priv fn poll(mut lookup: Lookup) -> Found fails { std.sys.IoError, std.Malformed } {
+    let (lines, ended) = bus_station.model_config.read_lines(mut lookup.child, mut lookup.output, mut lookup.at)?
+    for line in lines {
+        let value = std.json.Value.parse(line) ?? .Null
+        if (value.get("method") ?? .Null).as_str().is_some() { continue }
+        let id = (value.get("id") ?? .Null).as_u64()
+        if id == .Some(0) {
+            if (value.get("result") ?? .Null).is_null() { return .Unavailable }
+            bus_station.model_config.say(mut lookup.child, "{\"method\":\"initialized\",\"params\":{}}")?
+            bus_station.model_config.say(mut lookup.child, "{\"id\":1,\"method\":\"hooks/list\",\"params\":{\"cwds\":[${std.json.encode(lookup.root)}]}}")?
+        } else if id == .Some(1) {
+            let .Some((key, hash)) = listed_hook(value) else { return .Unavailable }
+            return .Trusted(["-c", lookup.setting.clone(), "-c", trust_setting(key, hash)])
+        }
+    }
+    if ended { .Unavailable } else { .Waiting }
+}
+
+/// Read what Codex has said so far. The caller closes the lookup once it is no
+/// longer waiting.
+pub fn Lookup.step(mut lookup: Lookup, now: u64) -> Found {
+    if now >= lookup.deadline { return .Unavailable }
+    poll(mut lookup) ?? .Unavailable
+}
+
+pub fn Lookup.close(move lookup: Lookup) needs { std.sys.Process } {
+    let Lookup { child, .. } = lookup
+    std.sys.IoChild.abort(move child)
+}

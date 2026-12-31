@@ -1,0 +1,288 @@
+/// The session log: what happened in one run of the station, as JSON lines for
+/// a VictoriaLogs store on this computer. Records wait in RAM until the store
+/// has taken them. The station never reads them back.
+namespace bus_station.session_log
+
+pub const DEFAULT_PORT: u16 = 9428
+/// Text of one record. JSON can make it six times longer, and a record carries
+/// at most two such texts, which stays below the store's 2 MB for one line.
+priv const PART_BYTES: u64 = 128 * 1024
+priv const BUFFER_BYTES: u64 = 32 * 1024 * 1024
+/// Leaving out a little more at once keeps a flood from moving the buffer for
+/// every record.
+priv const DROP_BYTES: u64 = 1024 * 1024
+priv const BATCH_BYTES: u64 = 1024 * 1024
+/// Lengths of the tokens that the station makes: 16 random bytes and a UUID.
+priv const HEX_TOKEN: u64 = 32
+priv const UUID_TOKEN: u64 = 36
+priv const REDACTED: str = "[redacted]"
+/// The author of records about the station itself.
+pub const STATION: str = "station"
+
+/// The provider turn that an agent works in.
+@derive(std.Json)
+pub struct ActiveTurn {
+    pub provider: str,
+    pub turn: str,
+}
+
+@derive(std.Json)
+pub struct SeenLease {
+    pub owner: str,
+    pub generation: u64,
+    pub expires: f64,
+    // False once its release or expiry is recorded.
+    pub held: bool,
+}
+
+@derive(std.Json)
+pub struct SeenAgent {
+    pub state: str,
+    pub online: bool,
+    pub archived: bool,
+}
+
+@derive(std.Json)
+pub struct SeenCard {
+    pub agent: str,
+    pub task: str,
+    pub tool: str,
+    pub deadline_ms: u64,
+}
+
+/// What was recorded already, to find what is new in the station's state.
+@derive(std.Json)
+pub struct Seen {
+    pub message: u64 = 0,
+    pub message_time: i64 = 0,
+    pub agents: Map<str, SeenAgent> = Map.new(),
+    pub leases: Map<str, SeenLease> = Map.new(),
+    pub tasks: Map<str, str> = Map.new(),
+    pub reviews: Vec<str> = [],
+    pub cards: Map<str, SeenCard> = Map.new(),
+}
+
+/// Plain data, so that it can move to another process with the station.
+@derive(std.Json)
+pub struct Log {
+    // Without a session nothing is recorded, as in the lab and in tests.
+    pub session: str = "",
+    pub project: str = "",
+    /// The web page that shows this session.
+    pub link: str = "",
+    pub seen: Seen = Seen {},
+    pub active: Map<str, ActiveTurn> = Map.new(),
+    priv secrets: Map<str, bool> = Map.new(),
+    // Encoded records, oldest first.
+    priv lines: Vec<str> = [],
+    priv bytes: u64 = 0,
+    // What the store is taking now. It is sent again until that succeeds.
+    priv batch: Vec<str> = [],
+    priv dropped: u64 = 0,
+    priv turns: u64 = 0,
+    priv last_time: i64 = 0,
+}
+
+/// One event. Empty fields are left out.
+pub struct Entry {
+    pub event: str,
+    pub agent: str,
+    pub text: str,
+    pub task: str = "",
+    pub provider: str = "",
+    pub turn: str = "",
+    /// The original, when `text` is only its readable part.
+    pub raw: str = "",
+    /// When it happened, if that is known better than now.
+    pub time: i64 = 0,
+    pub fields: Vec<(str, str)> = [],
+}
+
+pub fn Log.new() -> Log { Log {} }
+
+/// Start recording. `started` is the wall clock in nanoseconds.
+pub fn Log.open(mut log: Log, session: str, project: str, port: u16, started: i64) {
+    log.session = session.clone()
+    log.project = project.clone()
+    log.link = link(session, port, started)
+}
+
+/// The query page of the store with one session and the day from its start.
+priv fn link(session: str, port: u16, started: i64) -> str {
+    let query = ""
+    std.enc.push_percent(mut query, "{session=\"$session\"}", .Component)
+    let end = std.time.format_rfc3339(std.time.Timestamp { ns: (started / 1_000_000_000 + 86_400) * 1_000_000_000 })
+    "http://127.0.0.1:$port/select/vmui/#/?query=$query&g0.range_input=1d&g0.end_input=$end&g0.relative_time=none&limit=1000"
+}
+
+/// Never record this token, wherever it occurs.
+pub fn Log.hide(mut log: Log, token: str) {
+    if !log.session.is_empty() { log.secrets.insert(token.clone(), true) }
+}
+
+/// A new ID for one provider turn.
+pub fn Log.next_turn(mut log: Log) -> str {
+    log.turns += 1
+    "${log.session}-${log.turns}"
+}
+
+priv fn redact(text: str, secrets: Map<str, bool>) -> str {
+    let out = ""
+    let kept: u64 = 0
+    let start: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() {
+            let ch = text.byte(i)
+            if std.text.is_ascii_digit(ch) || (ch >= 'a' && ch <= 'f') || ch == '-' { continue }
+        }
+        // A run of token characters ends here.
+        while start + HEX_TOKEN <= i {
+            let size: u64 = 0
+            if start + UUID_TOKEN <= i && secrets.contains_str(text[start..start + UUID_TOKEN]) {
+                size = UUID_TOKEN
+            } else if secrets.contains_str(text[start..start + HEX_TOKEN]) {
+                size = HEX_TOKEN
+            }
+            if size == 0 {
+                start += 1
+                continue
+            }
+            out.push(text[kept..start])
+            out.push(REDACTED)
+            start += size
+            kept = start
+        }
+        start = i + 1
+    }
+    out.push(text[kept..text.len()])
+    out
+}
+
+/// Pieces of at most `limit` bytes, cut between characters.
+priv fn split(text: str, limit: u64) -> Vec<str> {
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.floor_char_boundary(at + limit)
+        parts.push(text[at..end].clone())
+        at = end
+    }
+    parts
+}
+
+priv fn encode(fields: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.new()
+    for (key, value) in fields {
+        if value.is_empty() { continue }
+        out.push_byte(if out.is_empty() { '{' } else { ',' })
+        std.json.push_str_with(mut out, key, .{})
+        out.push_byte(':')
+        std.json.push_str_with(mut out, value, .{})
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Every record gets a time of its own, so that sorting by time keeps the order.
+priv fn stamp(mut last: i64, time: i64) -> i64 {
+    last = std.num.max(time, last + 1)
+    last
+}
+
+/// Record one event at `now`, the wall clock in nanoseconds.
+pub fn Log.add(mut log: Log, now: i64, entry: Entry) {
+    if log.session.is_empty() { return }
+    let texts = split(redact(entry.text, log.secrets), PART_BYTES)
+    let raws = split(redact(entry.raw, log.secrets), PART_BYTES)
+    let count = std.num.max<u64>(std.num.max(texts.len(), raws.len()), 1)
+    let provider = entry.provider.clone()
+    let turn = entry.turn.clone()
+    if turn.is_empty() && log.active.lookup(entry.agent) is .Some(active) {
+        provider = active.provider.clone()
+        turn = active.turn.clone()
+    }
+    for i in 0..count {
+        let time = if entry.time > 0 { stamp(mut log.seen.message_time, entry.time) } else { stamp(mut log.last_time, now) }
+        let fields: Vec<(str, str)> = [
+            ("_time", std.time.format_rfc3339(std.time.Timestamp { ns: time })),
+            // The store needs some text in every record.
+            ("_msg", if i < texts.len() { texts[i].clone() } else { "(${entry.event})" }),
+            ("session", log.session.clone()), ("project", log.project.clone()), ("agent", entry.agent.clone()),
+            ("event", entry.event.clone()), ("task", redact(entry.task, log.secrets)), ("provider", provider.clone()), ("turn", turn.clone()),
+            ("raw", if i < raws.len() { raws[i].clone() } else { "" }),
+        ]
+        if count > 1 {
+            fields.push(("part", "${i + 1}"))
+            fields.push(("parts", "$count"))
+        }
+        for (key, value) in entry.fields { fields.push((key.clone(), redact(value, log.secrets))) }
+        log.keep(encode(fields))
+    }
+}
+
+priv fn Log.keep(mut log: Log, line: str) {
+    log.bytes += line.len()
+    log.lines.push(line.clone())
+    if log.bytes <= BUFFER_BYTES { return }
+    let count: u64 = 0
+    while log.bytes > BUFFER_BYTES - DROP_BYTES {
+        log.bytes -= log.lines[count].len()
+        count += 1
+    }
+    log.lines.drop_front(count)
+    log.dropped += count
+}
+
+pub fn Log.is_empty(log: Log) -> bool { log.lines.is_empty() && log.batch.is_empty() }
+
+/// The next request body, or the one that was not taken yet.
+pub fn Log.next_batch(mut log: Log) -> str {
+    if log.batch.is_empty() {
+        let size: u64 = 0
+        let count: u64 = 0
+        while count < log.lines.len() && (count == 0 || size + log.lines[count].len() <= BATCH_BYTES) {
+            size += log.lines[count].len()
+            log.batch.push(log.lines[count].clone())
+            count += 1
+        }
+        log.lines.drop_front(count)
+        log.bytes -= size
+    }
+    std.text.join(log.batch, "\n")
+}
+
+/// The store has the batch. Say how many records it never got.
+pub fn Log.delivered(mut log: Log, now: i64) {
+    log.batch.clear()
+    if log.dropped == 0 { return }
+    let count = log.dropped
+    log.dropped = 0
+    log.add(now, .{ event: "records_dropped", agent: STATION, fields: [("dropped", "$count")],
+        text: "The store was not reachable and the buffer was full: the oldest $count records are missing" })
+}
+
+/// The log for the next version of the program, but without the records that
+/// `waiting` gives.
+pub fn Log.save(log: Log) -> Log {
+    let copy = log.clone()
+    copy.lines = []
+    copy.batch = []
+    copy.bytes = 0
+    copy
+}
+
+/// The records that the store has not confirmed, one on each line.
+pub fn Log.waiting(log: Log) -> str {
+    let text = std.text.join(log.batch, "\n")
+    if !text.is_empty() && !log.lines.is_empty() { text.push("\n") }
+    text.push(std.text.join(log.lines, "\n"))
+    text
+}
+
+/// Put them back into a saved log.
+pub fn Log.refill(mut log: Log, waiting: str) {
+    for line in waiting.lines() {
+        log.bytes += line.len()
+        log.lines.push(line.clone())
+    }
+}

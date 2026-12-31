@@ -1,0 +1,83 @@
+namespace bus_station
+
+priv fn listener_present(port: u16) -> bool needs { std.sys.Net } fails { CliError } {
+    let address = std.sys.SocketAddr.localhost(port)
+    let timeout = std.os.Timespec { sec: 2, nsec: 0 }
+    try {
+        let socket = std.sys.Net.connect(address, .Some(timeout))?
+        std.sys.Net.close_quiet(move socket)
+        true
+    } catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNREFUSED => false,
+        std.sys.IoError { kind, .. } => fail CliError { message: "cannot probe local station on port $port: ${kind.message()}" },
+    }
+}
+
+priv fn child_ready(mut child: std.sys.IoChild, port: u16) -> bool needs { std.sys.Clock } {
+    let response = std.bytes.Bytes.new()
+    let deadline = client_budget(5000)
+    let banner = "Bus Station listening on http://127.0.0.1:$port"
+    while response.len() < 512 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        let count = child.read_stdout_within(mut response, deadline - now) ?? 0
+        if count == 0 { return false }
+        let text = response.to_str() ?? ""
+        let end = text.find("\n") ?? text.len()
+        if end < text.len() {
+            let line = text[0..end]
+            return line == banner || line.starts_with("$banner ")
+        }
+    }
+    false
+}
+
+/// A long-lived station must not pin unrelated descriptors this client inherited.
+priv fn close_inherited_on_exec() needs { std.sys.Fs, std.os.Libc } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/dev/fd") ?? []
+    for entry in entries {
+        let fd = std.num.parse_u64(entry.name) ?? 0
+        if fd > 2 {
+            // The descriptor used for this listing is already closed.
+            std.os.Libc.fcntl(fd.to_i32(), std.os.F_SETFD, std.os.FD_CLOEXEC) ?? 0
+        }
+    }
+}
+
+pub fn start_manual_station(port: u16) -> Option<u32>
+    needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.os.Libc }
+    fails { CliError, std.sys.IoError } {
+    if listener_present(port)? {
+        return .None
+    }
+    let executable = find_self()?
+    let command = std.sys.command(executable)
+    command.args = ["serve", "--no-dashboard", "--port", "$port"]
+    close_inherited_on_exec()
+    let child = std.sys.spawn_io(command, .{
+        stdin: .Null, stdout: .Capture, stderr: .Null,
+        own_group: true, reset_sigpipe: true, detached: true,
+    })?
+    if child_ready(mut child, port) {
+        let pid = child.pid()
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => (),
+            .Err(std.sys.IoDetachError { child: attached, .. }) => {
+                attached.abort()
+                fail CliError { message: "could not detach the new Bus Station process" }
+            },
+        }
+        std.sys.Stdio.eprintln("Started manual Bus Station on port $port (PID $pid). It stays running until stopped.")
+        return .Some(pid)
+    }
+    child.abort()
+    let remaining: u64 = 20
+    while remaining > 0 {
+        if listener_present(port)? {
+            return .None
+        }
+        remaining -= 1
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail CliError { message: "could not start Bus Station on port $port; run serve --no-dashboard --port $port for diagnostics" }
+}

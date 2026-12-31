@@ -1,0 +1,58 @@
+/// What the launch menu and the dashboard share: safe text and the raw
+/// terminal mode.
+namespace bus_station.operator_ui
+
+/// How long an unfinished escape sequence may take before Esc counts as a key.
+pub const ESCAPE_WAIT_NS: u64 = 30_000_000
+
+priv fn hidden(c: u32) -> bool {
+    c < 32 || (c >= 0x7f && c <= 0x9f) || c == 0x2028 || c == 0x2029 || c == 0x061c ||
+        c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+/// Text from agents or the operator, with controls and direction overrides shown
+/// as escapes. `limit` counts bytes of `text`.
+pub fn terminal_text(text: str, limit: u64) -> str {
+    let end = text.floor_char_boundary(std.num.min(limit, text.len()))
+    let out = ""
+    for c in text[0..end].chars() {
+        if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if hidden(c) {
+            out.push("\\u{")
+            std.text.push_hex_u64(mut out, c.to_u64(), 1)
+            out.push("}")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    if end < text.len() { out.push("…") }
+    out
+}
+
+/// A tool request waiting for the operator. `lines` holds every input field, as
+/// `approvals.Request.display_lines` returns them.
+@derive(Eq)
+pub struct Approval {
+    pub id: u64,
+    pub agent: str,
+    pub tool: str,
+    pub task: str,
+    pub lines: Vec<str>,
+}
+
+pub fn set_raw() -> std.sys.TtyMode needs { std.sys.Tty } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Tty.raw_mode(fd)?
+}
+
+pub fn restore(mode: std.sys.TtyMode) needs { std.sys.Tty } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Tty.restore(fd, mode)?
+}

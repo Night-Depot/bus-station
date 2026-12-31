@@ -1,0 +1,483 @@
+namespace bus_station
+
+// A log and the station's public text show this much recent traffic.
+priv const RECENT: u64 = 10
+// Sockets and the keyboard wait for each other this long in the operator window.
+priv const KEY_WAIT_MS: u64 = 20
+// The version that package.lock and the sources were checked with.
+priv const COMPILER_VERSION: str = "0.0.26"
+priv const LOG_NOTICE: str = "Session log offline, retrying"
+
+@derive(std.Json)
+struct StationOptions {
+    port: u16,
+    // The workspace of the Dispatcher and its agents.
+    managed: Option<str> = .None,
+    dispatcher_model: Option<str> = .None,
+    integration_root: Option<str> = .None,
+    dashboard: bool = true,
+    refresh: u64 = 2,
+    // Rebuild the station from the source of this project and replace it in place.
+    watch: bool = false,
+}
+
+priv fn is_terminal(number: i32) -> bool needs { std.sys.Tty } {
+    let fd = std.os.from_raw(number)
+    let terminal = (try std.sys.Tty.winsize(fd)).is_ok()
+    let _ = std.os.into_raw(move fd)
+    terminal
+}
+
+priv fn keep_running(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } fails { std.sys.IoError } {
+    !std.tasks.scope_cancelled() && (std.sys.Signals.try_recv(signals)?).is_none()
+}
+
+priv fn open_watcher(root: str, compiler: Option<str>) -> Option<bus_station.watch_dev.Watcher>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(executable) = compiler else { return .None }
+    .Some(bus_station.watch_dev.Watcher.new(root, executable)?)
+}
+
+priv fn close_watcher(move watcher: Option<bus_station.watch_dev.Watcher>) needs { std.sys.Fs, bus_station.carried.Children } {
+    let active = std.Option.get(move watcher) catch { NotFound {} => return }
+    bus_station.watch_dev.Watcher.close(move active)
+}
+
+priv fn start_managed(mut app: bus_station.protocol.StationApp, root: str,
+    models: Option<bus_station.model_config.Settings>, port: u16) -> Option<bus_station.protocol.Coordinator>
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bus_station.store.Error } {
+    let .Some(chosen) = models else { return .None }
+    .Some(bus_station.protocol.Coordinator.start(mut app, root, chosen, port)?)
+}
+
+priv fn discover_models(mut supervisor: Option<bus_station.protocol.Coordinator>, mut app: bus_station.protocol.StationApp)
+    needs { std.sys.Clock, bus_station.carried.Children } {
+    let .Some(active) = std.mem.take(mut supervisor) else { return }
+    active.discover_models(mut app)
+    close_supervisor(std.mem.replace(mut supervisor, .Some(move active)))
+}
+
+priv fn close_supervisor(move supervisor: Option<bus_station.protocol.Coordinator>) needs { bus_station.carried.Children } {
+    let active = std.Option.get(move supervisor) catch { NotFound {} => return }
+    bus_station.protocol.Coordinator.close(move active)
+}
+
+priv fn open_integration(root: Option<str>) -> Option<std.os.DirFd> needs { std.sys.Fs, std.os.Libc }
+    fails { CliError, std.os.Errno } {
+    let .Some(path) = root else { return .None }
+    .Some(std.os.DirFd.open_dir_nofollow(workspace(path, "--integration-root")?)?)
+}
+
+priv fn close_integration(move integration: Option<std.os.DirFd>) needs { std.os.Libc } {
+    let root = std.Option.get(move integration) catch { NotFound {} => return }
+    std.os.DirFd.close_quiet(move root)
+}
+
+priv fn open_screen(app: bus_station.protocol.StationApp, options: StationOptions, address: str) -> bus_station.dashboard.Screen
+    needs { std.sys.Env } {
+    bus_station.dashboard.Screen.new(options.managed.is_some(), address, app.model_settings(),
+        bus_station.dashboard.color_enabled(), options.refresh * 1_000_000_000)
+}
+
+/// Requests of managed agents go to the operator only while this window shows
+/// them.
+priv fn accept_approvals(mut supervisor: Option<bus_station.protocol.Coordinator>) needs { std.sys.Env, bus_station.carried.Children } {
+    let .Some(active) = std.mem.take(mut supervisor) else { return }
+    active.accept_approvals()
+    close_supervisor(std.mem.replace(mut supervisor, .Some(move active)))
+}
+
+priv fn step_managed(mut supervisor: Option<bus_station.protocol.Coordinator>, mut app: bus_station.protocol.StationApp)
+    needs { std.sys.Clock, bus_station.carried.Children, std.sys.Random, std.sys.Fs }
+    fails { bus_station.store.Error } {
+    let .Some(active) = std.mem.take(mut supervisor) else { return }
+    let outcome = try active.step(mut app)
+    close_supervisor(std.mem.replace(mut supervisor, .Some(move active)))
+    outcome?
+}
+
+priv fn approvals_notice(supervisor: Option<bus_station.protocol.Coordinator>) -> str {
+    if supervisor is .Some(active) { active.approvals_notice.clone() } else { "" }
+}
+
+priv fn turn(mut host: bus_station.transport.Host<bus_station.protocol.StationApp>, mut sender: bus_station.session_log.Sender,
+    integration: Option<std.os.DirFd>, wait_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc }
+    fails { std.sys.IoError } {
+    host.turn(wait_ms)?
+    if integration is .Some(root) { host.server.app.run_integration(root) }
+    host.server.app.observe()
+    sender.step(mut host.server.app.log)
+}
+
+/// The store of the session log. Only the tests choose another port.
+priv fn log_port() -> u16 needs { std.sys.Env } {
+    let port = std.num.parse_u64(std.sys.Env.var("BUS_STATION_LOG_PORT") ?? "") ?? bus_station.session_log.DEFAULT_PORT.to_u64()
+    if port > 65535 { bus_station.session_log.DEFAULT_PORT } else { port.to_u16() }
+}
+
+/// Record how the run ended. The caller still closes the supervisor.
+priv fn end_log(mut app: bus_station.protocol.StationApp, mut supervisor: Option<bus_station.protocol.Coordinator>, problem: str)
+    needs { std.sys.Clock, bus_station.carried.Children } {
+    if std.mem.take(mut supervisor) is .Some(active) {
+        active.log_unfinished(mut app)
+        close_supervisor(std.mem.replace(mut supervisor, .Some(move active)))
+    }
+    app.end_log(problem)
+}
+
+priv fn clipboard_image() -> str needs { std.sys.Process } fails { bus_station.store.Error } {
+    let max_bytes: u64 = 4 * 1024 * 1024
+    let mac = std.os.target() is .MacOs
+    let cmd = if mac { std.sys.command("/usr/bin/osascript") } else { std.sys.command("wl-paste") }
+    if mac {
+        cmd.args = ["-l", "JavaScript", "-e", r#"
+ObjC.import('AppKit')
+const pasteboard = $.NSPasteboard.generalPasteboard
+let data = pasteboard.dataForType($.NSPasteboardTypePNG)
+if (!data || data.isNil()) {
+    const tiff = pasteboard.dataForType($.NSPasteboardTypeTIFF)
+    if (!tiff || tiff.isNil()) throw Error("No clipboard image")
+    const bitmap = $.NSBitmapImageRep.imageRepWithData(tiff)
+    data = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}))
+}
+if (data.length > 4194304) throw Error("Image exceeds 4 MiB")
+ObjC.unwrap(data.base64EncodedStringWithOptions(0))
+"#]
+    } else {
+        cmd.args = ["--no-newline", "--type", "image/png"]
+    }
+    cmd.timeout_ns = 1_000_000_000
+    let output = std.sys.run_bytes(cmd, 6 * 1024 * 1024) catch {
+        std.sys.IoError { .. } => fail bus_station.store.Error { message: "Could not read a clipboard PNG" },
+    }
+    if output.truncated || !(output.status is .Code { code: 0 }) {
+        fail bus_station.store.Error { message: "Copy an image up to 4 MiB and try Ctrl+V again" }
+    }
+    let bytes = if mac {
+        let encoded = std.text.from_utf8_lossy(output.stdout).trim()
+        std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard) ?? []
+    } else {
+        output.stdout.clone()
+    }
+    if bytes.len() < 8 || bytes.len() > max_bytes || bytes.view_of()[0..8] != [137, 80, 78, 71, 13, 10, 26, 10] {
+        fail bus_station.store.Error { message: "Clipboard image must be a PNG up to 4 MiB" }
+    }
+    std.enc.base64_str(bytes, .Standard)
+}
+
+/// `pbcopy` works in every macOS terminal; elsewhere the terminal is asked to copy.
+priv fn copy_text(text: str) needs { std.sys.Process, std.sys.Stdio } fails { bus_station.store.Error } {
+    let failed = "the selected text could not be copied"
+    let ended: std.sys.Exit = try {
+        if !(std.os.target() is .MacOs) {
+            std.sys.Stdio.write_out("\x1b]52;c;${std.enc.base64_str(std.bytes.of_str(text), .Standard)}\x07")?
+            return
+        }
+        let cmd = std.sys.command("/usr/bin/pbcopy")
+        // Without a UTF-8 locale it reads the text as Mac Roman.
+        cmd.env = .Some(["LC_CTYPE=UTF-8"])
+        cmd.timeout_ns = 1_000_000_000
+        let child = std.sys.spawn_stdin(cmd)?
+        let written = try child.write_all(std.bytes.of_str(text))
+        let ended = child.close_exit()?
+        written?
+        ended
+    } catch {
+        std.sys.IoError { .. } => fail bus_station.store.Error { message: failed },
+    }
+    if !(ended is .Code { code: 0 }) { fail bus_station.store.Error { message: failed } }
+}
+
+/// Do what the operator decided on the screen. What the station refuses goes
+/// back to the screen with the reason. Returns whether to quit.
+priv fn apply_events(mut app: bus_station.protocol.StationApp, mut screen: bus_station.dashboard.Screen, now: f64) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    for event in screen.take_events() {
+        try {
+            match event {
+                .PasteImage => screen.attach_image(clipboard_image()?),
+                .Copy { text } => copy_text(text)?,
+                .SubmitImage { text, task, images } => app.operator_submit_image(text, task, images, now)?,
+                .Submit { text } => { let _ = app.operator_submit(text, now)? },
+                .FollowUp { task, text } => { let _ = app.operator_followup(task, text, now)? },
+                .Answer { seq, text } => { let _ = app.operator_answer(seq, text, false, now)? },
+                .Choose { seq, choice } => { let _ = app.operator_answer(seq, choice, true, now)? },
+                .Decide { id, allow } => if !app.decide_approval(id, allow) {
+                    fail bus_station.store.Error { message: "that request is no longer waiting" }
+                },
+                .Approve { id, revision } => app.operator_decide_review(id, revision, true, "", now)?,
+                .RequestChanges { id, revision, text } => app.operator_decide_review(id, revision, false, text, now)?,
+                .ArchiveFinished => app.operator_archive_finished(now)?,
+                .SelectModel { role, provider, id } => {
+                    app.choose_model(role, provider, id)?
+                    screen.set_settings(app.model_settings())
+                },
+                .SetLimit { archived, value } => {
+                    app.choose_limit(archived, value)?
+                    screen.set_settings(app.model_settings())
+                },
+                .Quit => return true,
+            }
+        } catch {
+            bus_station.store.Error { message } => screen.failed(event, message),
+        }
+    }
+    false
+}
+
+/// The tool requests that wait now, as the screen shows them.
+priv fn open_requests(mut app: bus_station.protocol.StationApp) -> Vec<bus_station.operator_ui.Approval>
+    needs { std.sys.Clock } fails { bus_station.store.Error } {
+    let shown: Vec<bus_station.operator_ui.Approval> = []
+    let pending = app.pending_approvals()
+    if pending.is_empty() { return shown }
+    let titles = app.operator_task_titles()?
+    for request in pending {
+        let id = request.task_id ?? ""
+        shown.push(.{
+            id: request.id, agent: bus_station.approvals.display_text(request.agent),
+            tool: bus_station.approvals.display_text(request.tool),
+            task: titles.lookup(id) ?? id.clone(), lines: request.display_lines(),
+        })
+    }
+    shown
+}
+
+/// The operator window, new or from the version before.
+priv fn run_operator_screen(mut host: bus_station.transport.Host<bus_station.protocol.StationApp>, mut watcher: Option<bus_station.watch_dev.Watcher>, mut supervisor: Option<bus_station.protocol.Coordinator>,
+    mut sender: bus_station.session_log.Sender, integration: Option<std.os.DirFd>, signals: std.sys.SignalWatcher, listener: std.os.Fd,
+    options: StationOptions, move screen: bus_station.dashboard.Screen, old: Option<bus_station.dashboard.SavedTerminal>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bus_station.carried.Children, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Tty }
+    fails { std.sys.IoError, bus_station.store.Error } {
+    accept_approvals(mut supervisor)
+    let terminal = if old is .Some(saved) { saved.restore()? } else { bus_station.dashboard.Terminal.open()? }
+    defer { terminal.close() }
+    let previous = ""
+    while keep_running(signals)? {
+        turn(mut host, mut sender, integration, KEY_WAIT_MS)?
+        step_managed(mut supervisor, mut host.server.app)?
+        let wall = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+        let now = std.sys.Clock.now()
+        // Keys apply to what is open now, not to what was open when drawn.
+        screen.set_approvals(open_requests(mut host.server.app)?)
+        if screen.due(now) {
+            screen.set_settings(host.application().model_settings())
+            screen.load(std.json.encode(host.application().operator_snapshot(wall, std.u64.MAX)?), now)
+            if screen.prompted_agent() is .Some(agent) { screen.set_prompts(host.application().operator_prompts(agent)) }
+        }
+        screen.input(terminal.read()?, now)
+        if apply_events(mut host.server.app, mut screen, wall) { return }
+        let (cols, lines) = terminal.size()
+        screen.status = approvals_notice(supervisor)
+        if watcher.is_some() {
+            let .Some(status) = step_watcher(mut host, mut watcher, mut sender, supervisor, integration, listener, signals, options,
+                .Some(Window { screen: screen.save(), terminal: terminal.save() }), terminal.idle()) else { return }
+            // The build comes first: a narrow window cuts the end.
+            screen.status = if status.is_empty() || screen.status.is_empty() { "$status${screen.status}" } else { "$status · ${screen.status}" }
+        }
+        if sender.down { screen.status = if screen.status.is_empty() { LOG_NOTICE } else { "$LOG_NOTICE · ${screen.status}" } }
+        let output = screen.draw(cols, lines, now)
+        if output != previous {
+            std.sys.Stdio.write_out(output)?
+            previous = move output
+        }
+    }
+}
+
+/// Without an operator terminal only the agent-safe view is printed, and no
+/// input is read. It never contains private channels.
+priv fn run_public(mut host: bus_station.transport.Host<bus_station.protocol.StationApp>, mut watcher: Option<bus_station.watch_dev.Watcher>, mut supervisor: Option<bus_station.protocol.Coordinator>,
+    mut sender: bus_station.session_log.Sender, integration: Option<std.os.DirFd>, signals: std.sys.SignalWatcher, listener: std.os.Fd,
+    endpoint: str, options: StationOptions)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bus_station.carried.Children, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Tty }
+    fails { std.sys.IoError, bus_station.store.Error } {
+    let terminal = is_terminal(1)
+    let color = terminal && bus_station.dashboard.color_enabled()
+    let shown = options.dashboard
+    let previous = ""
+    let due: u64 = 0
+    let page = ""
+    while keep_running(signals)? {
+        turn(mut host, mut sender, integration, 100)?
+        if sender.take_notice() { std.sys.Stdio.eprintln("bus-station: $LOG_NOTICE") }
+        step_managed(mut supervisor, mut host.server.app)?
+        let ticks = std.sys.Clock.now()
+        if !shown || (watcher.is_none() && ticks < due) { continue }
+        if ticks >= due {
+            due = ticks + options.refresh * 1_000_000_000
+            let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+            let snapshot = std.json.encode(host.application().snapshot(now, RECENT)?)
+            page = bus_station.dashboard.plain(std.json.Value.parse(snapshot) ?? .Null, endpoint, color)
+        }
+        let status = ""
+        if watcher.is_some() {
+            let .Some(text) = step_watcher(mut host, mut watcher, mut sender, supervisor, integration, listener, signals, options, .None, true) else { return }
+            status = "$text\n"
+        }
+        let output = "$status$page"
+        // A log gets every refresh, a terminal and the watch only changes.
+        if output == previous && (terminal || options.watch) { continue }
+        previous = output.clone()
+        std.sys.Stdio.write_out(if terminal { "\x1b[2J\x1b[H$output" } else { output }) catch {
+            std.sys.IoError { .. } => {
+                // Agents keep their station when the reader of the log leaves.
+                std.sys.Stdio.eprintln("Dashboard stopped: cannot write it")
+                shown = false
+                // This also ends the watch, which may be waiting for clients to leave.
+                host.server.closing = false
+                host.server.app.hold(false)
+            },
+        }
+    }
+}
+
+/// The directory that --managed names, checked before anything starts.
+priv fn workspace(path: str, flag: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let root = std.sys.Fs.resolve(path) ?? ""
+    let stat = std.sys.Fs.stat(root) catch { std.sys.IoError { .. } => fail CliError { message: "$flag directory not found: $path" }, }
+    if !(stat.kind is .Dir) { fail CliError { message: "$flag must name a directory: $path" } }
+    root
+}
+
+/// Look where install.sh does: BLOOD_EXE, then PATH, then the usual home.
+priv fn find_compiler() -> str needs { std.sys.Env, std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let chosen = std.sys.Env.var_non_empty("BLOOD_EXE")
+    let found = std.sys.which(chosen ?? "blood", .BinaryOnly)
+    if chosen is .Some(name) && found.is_none() {
+        if name.contains("/") && std.sys.Fs.exists(name)? {
+            fail CliError { message: "BLOOD_EXE is not an executable file: $name" }
+        }
+        fail CliError { message: "BLOOD_EXE not found: $name" }
+    }
+    if found.is_none() && std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        found = std.sys.which(std.path.join(home, ".blood/bin/blood"), .BinaryOnly)
+    }
+    let .Some(path) = found else {
+        fail CliError { message: "no Blood compiler found; install Blood $COMPILER_VERSION, put blood on PATH or set BLOOD_EXE" }
+    }
+    // Builds run in the source directory, so a relative path would not hold.
+    std.path.join(std.sys.Fs.resolve(".")?, path)
+}
+
+/// Only this project has a station to rebuild, with one version of
+/// the compiler.
+priv fn station_compiler(root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError, std.sys.IoError } {
+    if !bus_station.watch_dev.is_own_source(root) {
+        fail CliError { message: "--watch is only for developing Bus Station, and $root is not its source; run the same command without --watch" }
+    }
+    let compiler = find_compiler()?
+    let cmd = std.sys.command(compiler)
+    cmd.cwd = root.clone()
+    cmd.args = ["--version"]
+    cmd.timeout_ns = 10_000_000_000
+    let answer = std.sys.Process.run(cmd) catch {
+        _ => fail CliError { message: "cannot run the Blood compiler $compiler: --version failed" },
+    }
+    // The commit follows the version: blood 0.0.26 (#26b18274, ...).
+    if !"${answer.stdout.trim()} ".starts_with("blood $COMPILER_VERSION ") {
+        fail CliError { message: "--watch needs Blood $COMPILER_VERSION, but $compiler is: ${answer.stdout.trim()}" }
+    }
+    compiler
+}
+
+/// Whether the listener on an occupied port answers like a station.
+priv fn recognizes_station(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let reply = bus_station.transport.request(port, "GET", "/dashboard?limit=1", [], "", 1000) catch {
+        bus_station.transport.Error { .. } => return false,
+    }
+    let value = std.json.Value.parse(reply.body) ?? .Null
+    reply.status == 200 && (value.get("captured_at") ?? .Null).as_f64().is_some() &&
+        (value.get("agents") ?? .Null).is_array() && (value.get("reservations") ?? .Null).is_array() &&
+        (value.get("global_messages") ?? .Null).is_array()
+}
+
+priv fn bind_station_port(port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { CliError, std.sys.IoError } {
+    bus_station.transport.listen(port) catch {
+        // EADDRINUSE on macOS and Linux.
+        std.sys.IoError { kind: .Other { code }, .. } if code == 48 || code == 98 => {
+            let advice = "Bus Station did not stop it. To run an independent station, use `bus-station serve --port 0`, which picks a free port and prints it, or set BUS_STATION_PORT to a free port for a launch without options."
+            if recognizes_station(port) {
+                fail CliError { message: "port $port on 127.0.0.1 appears to be used by a Bus Station. If it is yours, connect with `bus-station connect --port $port`. $advice" }
+            }
+            fail CliError { message: "port $port on 127.0.0.1 is in use by a listener that is not a recognized Bus Station. $advice" }
+        },
+        other => fail other,
+    }
+}
+
+/// Run one RAM-only station with its foreground dashboard until it is stopped.
+pub fn run_station(options: StationOptions)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bus_station.carried.Children, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Tty }
+    fails { CliError, std.sys.IoError, std.os.Errno, bus_station.store.Error } {
+    // Everything that can be wrong with the command is checked before it listens.
+    let root: Option<str> = .None
+    let models: Option<bus_station.model_config.Settings> = .None
+    if options.managed is .Some(path) {
+        root = .Some(workspace(path, "--managed")?)
+        models = .Some(bus_station.model_config.role_models(options.dispatcher_model)?)
+    }
+    // The agents of a managed station save their edits in its workspace.
+    let source = root ?? std.sys.Fs.resolve(".")?
+    let compiler: Option<str> = if options.watch { .Some(station_compiler(source)?) } else { .None }
+    let integration = open_integration(options.integration_root)?
+    defer { close_integration(move integration) }
+
+    let listener = bind_station_port(options.port)?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let app = bus_station.protocol.StationApp.with_runtime_ids()?
+    if integration.is_some() { app.enable_integration() }
+    let host = bus_station.transport.Host.open(listener, move app)?
+    defer { host.close() }
+    let watcher = open_watcher(source, compiler)?
+    defer { close_watcher(move watcher) }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer { std.sys.SignalWatcher.close(move signals) ?? () }
+    let actual = std.sys.Net.local_port(listener)?
+    let address = "127.0.0.1:$actual"
+    // Only the development of this project is recorded.
+    if options.watch { host.server.app.start_log(std.Uuid.v4()?.text(), source, log_port(), address, options.managed.is_some()) }
+    let link = host.application().log.link.clone()
+    // Whoever started the station may stop reading after the first line.
+    std.sys.Stdio.write_out("Bus Station listening on http://$address\n${if link.is_empty() { "" } else { "Session log: $link\n" }}")?
+    let sender = bus_station.session_log.Sender.new(log_port())
+    // Runs after the supervisor has stopped its agents.
+    defer { sender.finish(mut host.server.app.log) }
+    let supervisor = start_managed(mut host.server.app, source, models, actual)?
+    defer { close_supervisor(move supervisor) }
+    if std.sys.Env.var("BUS_STATION_NO_TITLE_REFINEMENT") is .None { host.server.app.refine_titles() }
+    if models is .Some(chosen) && (options.dashboard || chosen.needs_catalog()) { discover_models(mut supervisor, mut host.server.app) }
+    run_to_end(mut host, mut watcher, mut supervisor, mut sender, integration, signals, listener, address, options, .None)?
+}
+
+/// Run in the foreground and record how that ended. `old` is the window of the
+/// version before.
+priv fn run_to_end(mut host: bus_station.transport.Host<bus_station.protocol.StationApp>, mut watcher: Option<bus_station.watch_dev.Watcher>, mut supervisor: Option<bus_station.protocol.Coordinator>,
+    mut sender: bus_station.session_log.Sender, integration: Option<std.os.DirFd>, signals: std.sys.SignalWatcher, listener: std.os.Fd,
+    address: str, options: StationOptions, old: Option<Window>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bus_station.carried.Children, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Tty }
+    fails { std.sys.IoError, bus_station.store.Error } {
+    try {
+        if old is .Some(window) {
+            let screen = open_screen(host.application(), options, address)
+            screen.restore(window.screen)
+            run_operator_screen(mut host, mut watcher, mut supervisor, mut sender, integration, signals, listener, options, move screen, .Some(window.terminal.clone()))?
+        } else if options.dashboard && is_terminal(0) && is_terminal(1) {
+            let screen = open_screen(host.application(), options, address)
+            run_operator_screen(mut host, mut watcher, mut supervisor, mut sender, integration, signals, listener, options, move screen, .None)?
+        } else {
+            run_public(mut host, mut watcher, mut supervisor, mut sender, integration, signals, listener, address, options)?
+        }
+    } catch {
+        bus_station.store.Error { message } => {
+            end_log(mut host.server.app, mut supervisor, message)
+            fail bus_station.store.Error { message }
+        },
+        err => {
+            end_log(mut host.server.app, mut supervisor, "I/O error")
+            fail err
+        },
+    }
+    end_log(mut host.server.app, mut supervisor, "")
+}

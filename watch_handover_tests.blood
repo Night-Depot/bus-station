@@ -1,0 +1,48 @@
+namespace bus_station
+
+priv fn lost(old: str, new: str) -> str fails { std.json.Bad } {
+    first_loss(std.json.Value.parse(old)?, std.json.Value.parse(new)?, "state")
+}
+
+test "a loss is named and an addition is none" {
+    assert lost("{\"a\":[{\"b\":1}],\"c\":null}", "{\"new\":0,\"c\":null,\"a\":[{\"b\":1,\"d\":2}]}")? == ""
+    assert lost("{\"a\":[{\"b\":1}]}", "{\"a\":[{\"d\":1}]}")? == "state.a.b"
+    assert lost("{\"a\":{\"b\":1}}", "{\"a\":{\"b\":2}}")? == "state.a.b"
+    assert lost("{\"a\":[1,2]}", "{\"a\":[1]}")? == "state.a"
+    assert lost("{\"a\":{\"b\":1}}", "{\"a\":null}")? == "state.a.b"
+}
+
+test "a version refuses a state that it cannot keep" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = bus_station.protocol.StationApp.new("guide", "station", "session")
+        let supervisor = bus_station.protocol.Coordinator.start(mut app, "/", haiku_models(), 1)?
+        defer { bus_station.protocol.Coordinator.close(move supervisor) }
+        let options = StationOptions { port: 0, managed: .Some("/"), watch: true }
+        let screen = open_screen(app, options, "127.0.0.1:1")
+        screen.input([typed("unsent")], 0)
+        let log = bus_station.session_log.Log.new()
+        log.open("s1", "/", 1, 1)
+        log.add(1, .{ event: "message", agent: "You", text: "a record" })
+        let text = state_text(Handover {
+            options, listener: 3, integration: .None, app: app.save(), supervisor: .Some(supervisor.save()),
+            watcher: std.json.decode<bus_station.watch_dev.SavedWatcher>("{\"root\":\"/\",\"compiler\":\"blood\",\"scratch\":\"/none\",\"stamps\":[],\"running\":null,\"previous\":null,\"revision\":1}")?,
+            window: .Some(Window {
+                screen: screen.save(),
+                terminal: std.json.decode<bus_station.dashboard.SavedTerminal>("{\"mode\":[1],\"undo\":\"\"}")?,
+            }),
+            log: log.save(), log_down: true,
+        }, log.waiting())
+        assert text.contains("unsent") && text.contains("a record")
+        assert refusal_of(text) == ""
+        // One image per message and draft, from a version before several.
+        assert text.contains("\"images\":{}") && text.contains("\"images\":[],") && text.contains("\"image\":\"\"")
+        assert refusal_of(text.replace("\"images\":{}", "\"images\":{\"9\":\"aW1n\"}").replace("\"images\":[],", "").replace("\"image\":\"\"", "\"image\":\"ZHJhZnQ=\"")) == ""
+        assert refusal_of("$text\n") == "it would lose records of the session log"
+        assert refusal_of(text.replace("\"seen\":", "\"other\":1,\"seen\":")) == "it would lose state.log.other"
+        // Fields that only another version has.
+        assert refusal_of(text.replace("\"hook_settled\":", "\"other\":1,\"hook_settled\":")) == "it would lose state.supervisor.other"
+        assert refusal_of(text.replace("\"restored\":", "\"other\":1,\"restored\":")) == "it would lose state.window.screen.other"
+        assert refusal_of(text.replace("\"hook_settled\":false,", "")).starts_with("it cannot read the state: ")
+        assert refusal_of("").starts_with("it cannot read the state: ")
+    }
+}

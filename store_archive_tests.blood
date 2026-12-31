@@ -1,0 +1,396 @@
+namespace bus_station.store
+
+/// The fixture station with a managed Dispatcher.
+priv fn archive_fixture() -> Station fails { Error } {
+    let s = routing_fixture()?
+    let _ = set_responsibility(mut s, "DispatchDesk", "route", "routing")?
+    mark_managed(mut s, "DispatchDesk")?
+    s
+}
+
+/// A launched root owner that has read its assignment.
+priv fn launched_owner(mut s: Station, task: str) -> str fails { Error } {
+    let _ = original(mut s, task)?
+    let owner = allocate_child(mut s, "DispatchDesk", "orchestrator", task, task, 100.0)?
+    let assignment = assign_root(mut s, "DispatchDesk", task, owner, .None, 100.0)?
+    record_managed_launch(mut s, "DispatchDesk", owner, task)?
+    let _ = ack(mut s, owner, assignment.seq, .Some("DispatchDesk"))?
+    owner
+}
+
+priv fn say(mut s: Station, id: str, key: str, body: str, task: Option<str>) -> u64 fails { Error } {
+    let peer = if id == "DispatchDesk" { "You" } else { "DispatchDesk" }
+    publish(mut s, id, key, body, .Some(peer), task, 100.0)?.seq
+}
+
+priv fn archive(mut s: Station, seq: u64, name: str) -> ArchiveResult fails { Error } {
+    archive_agents(mut s, "DispatchDesk", seq, .Named([name.clone()]), Set.new(), 100.0, 20)?
+}
+
+/// The group request, which still archives only finished agents.
+priv fn finished(mut s: Station, seq: u64) -> ArchiveResult fails { Error } {
+    archive_agents(mut s, "DispatchDesk", seq, .AllFinished, Set.new(), 100.0, 20)?
+}
+
+priv fn skipped_for(result: ArchiveResult, id: str) -> str {
+    for skip in result.skipped {
+        if skip.id == id {
+            return skip.reason.clone()
+        }
+    }
+    ""
+}
+
+priv const ALL_REQUEST: str = "b0b2f3b6-34c6-4a4c-8d6b-0a1f7a6e6f10"
+
+test "archive proposals must match exact agent names in the newest message" {
+    let names: Vec<str> = ["RoutePlanner", "Stationmaster"]
+    assert named_targets_grounded("Хочу щоб у списку більше не було RoutePlanner і Stationmaster.", names)
+    assert named_targets_grounded("hide routeplanner, stationmaster", names)
+    assert !named_targets_grounded("Hide RoutePlannerOld and Stationmaster.", names)
+    assert !named_targets_grounded("Hide those two agents.", names)
+    assert !named_targets_grounded("Check RoutePlanner.", names)
+    assert !named_targets_grounded("Hide everything", [])
+}
+
+test "archive requires a verified completion and keeps history untouched" {
+    let s = archive_fixture()?
+    let a = launched_owner(mut s, "drawer")?
+    let _ = say(mut s, a, "partial", "RESULT | not an explicit completion", .Some("drawer"))?
+    set_managed_status(mut s, a, "done")?
+    // Reproduce a ledger that was closed without an explicit completion.
+    let .Some(route) = s.routes.lookup("drawer") else { assert false; return }
+    route.status = .Done
+    s.routes.insert("drawer", route.clone())
+    let source = say(mut s, "You", "archive", "archive $a", .None)?
+    assert skipped_for(finished(mut s, source)?, a) == "has no verified completion for its task"
+    route.status = .Started
+    s.routes.insert("drawer", move route)
+    let _ = say(mut s, a, "done", "DONE | actual explicit completion", .Some("drawer"))?
+
+    let turns: Set<str> = Set.new()
+    let _ = turns.insert(a.clone())
+    let busy = archive_agents(mut s, "DispatchDesk", source, .AllFinished, turns, 100.0, 20)?
+    assert busy.archived.is_empty()
+    assert skipped_for(busy, a) == "has an active turn"
+    register(mut s, "Imposter", "dispatcher", 100.0)?
+    assert !(try archive_agents(mut s, "Imposter", source, .Named([a.clone()]), Set.new(), 100.0, 20)).is_ok()
+    let spoofed = say(mut s, a, "spoof", "archive $a", .None)?
+    assert !(try archive(mut s, spoofed, a)).is_ok()
+    assert !(try archive(mut s, 9999, a)).is_ok()
+    assert operator_tasks(s, "You")?.len() == 1
+
+    let messages = s.history.len()
+    assert archive(mut s, source, a)?.archived.contains(a)
+    assert skipped_for(archive(mut s, source, a)?, a) == "already archived"
+    assert s.history.len() == messages
+    assert operator_tasks(s, "You")?.is_empty()
+    let found = search(s, a, Search { peer: .Some("DispatchDesk"), query: .Some("explicit completion") })?
+    assert found.messages.len() == 2
+    unarchive_for_managed_turn(mut s, a)
+    assert s.archived_agents.len() == 0
+}
+
+test "archive accepts a root owner only after its task is completed" {
+    let s = archive_fixture()?
+    let a = launched_owner(mut s, "setup")?
+    let _ = say(mut s, a, "result", "RESULT | installed", .Some("setup"))?
+    assert !(try declare_status(mut s, a, "done")).is_ok()
+    let _ = declare_status(mut s, a, "blocked")?
+    let _ = declare_status(mut s, a, "idle")?
+    let source = say(mut s, "You", "archive", "archive $a", .None)?
+    assert skipped_for(finished(mut s, source)?, a) == "still owns an unfinished task"
+    let _ = say(mut s, a, "done", "DONE | installed", .Some("setup"))?
+    let control = operator_request_archive_finished(mut s, "You", ALL_REQUEST, 100.0)?
+    assert archive_agents(mut s, "DispatchDesk", control.seq, .AllFinished, Set.new(), 100.0, 20)?.archived.contains(a)
+}
+
+test "archive hides a finished task only when all its agents are archived" {
+    let s = archive_fixture()?
+    let owner = launched_owner(mut s, "drawer")?
+    let helper = allocate_child(mut s, owner, "worker", "tests", "drawer", 100.0)?
+    record_managed_launch(mut s, owner, helper, "drawer")?
+    let _ = say(mut s, owner, "done-1", "DONE | finished", .Some("drawer"))?
+    set_managed_status(mut s, owner, "done")?
+    set_managed_status(mut s, helper, "running")?
+    let both = say(mut s, "You", "both", "archive $owner and $helper", .None)?
+    assert skipped_for(finished(mut s, both)?, owner) == "has an unfinished managed descendant"
+    set_managed_status(mut s, helper, "idle")?
+    assert archive(mut s, both, owner)?.archived.contains(owner)
+    // The helper is still in the Agents list.
+    assert operator_tasks(s, "You")?.len() == 1
+    assert archive(mut s, both, helper)?.archived.contains(helper)
+    assert operator_tasks(s, "You")?.is_empty()
+    // Dispatcher can still match a later message to the hidden task.
+    assert dispatcher_task_cards(s, "DispatchDesk")?[0].id == "drawer"
+    // Reusing the agent for other work does not bring the old task back.
+    unarchive_for_managed_turn(mut s, owner)
+    assert operator_tasks(s, "You")?.is_empty()
+
+    let _ = operator_followup(mut s, "You", "drawer", "more", "One more change", 100.0)?
+    assert operator_tasks(s, "You")?.len() == 1
+    assert skipped_for(finished(mut s, both)?, owner) == "still owns an unfinished task"
+    let _ = say(mut s, owner, "done-2", "DONE | finished", .Some("drawer"))?
+    assert skipped_for(finished(mut s, both)?, owner) == "has a queued message"
+    let .Some(update) = managed_next_private(s, owner)? else { assert false; return }
+    managed_ack_private(mut s, owner, update.seq)?
+    assert operator_tasks(s, "You")?.len() == 1
+    assert archive(mut s, both, owner)?.archived.contains(owner)
+    assert operator_tasks(s, "You")?.is_empty()
+}
+
+priv fn idle_agent(mut s: Station, task: str, status: str) -> str fails { Error } {
+    let id = allocate_child(mut s, "DispatchDesk", "orchestrator", task, task, 100.0)?
+    record_managed_launch(mut s, "DispatchDesk", id, task)?
+    set_managed_status(mut s, id, status)?
+    id
+}
+
+test "archive all skips live, queued, blocked, waiting and external agents" {
+    let s = archive_fixture()?
+    let done = idle_agent(mut s, "done", "done")?
+    let queued = idle_agent(mut s, "queued", "queued")?
+    let blocked = idle_agent(mut s, "blocked", "blocked")?
+    let locked = idle_agent(mut s, "locked", "done")?
+    let _ = reserve_many(mut s, locked, ["fixture.txt"], 15, 100.0)?
+    let waiting = idle_agent(mut s, "waiting", "done")?
+    let question = say(mut s, waiting, "question", "QUESTION | needs an answer", .Some("waiting"))?
+    let work = idle_agent(mut s, "work", "done")?
+    let _ = publish(mut s, "DispatchDesk", "queued-work", "read an update", .Some(work.clone()), .None, 100.0)?
+    let _ = set_responsibility(mut s, "Alpha", "external", "external")?
+    set_managed_status(mut s, "Alpha", "done")?
+    let unconfirmed = say(mut s, "You", "all", "archive all finished agents", .None)?
+    assert !(try operator_request_archive_finished(mut s, "Alpha", ALL_REQUEST, 100.0)).is_ok()
+    let request = operator_request_archive_finished(mut s, "You", ALL_REQUEST, 100.0)?
+    assert is_archive_finished_control(request)
+    assert !is_archive_finished_control(message_at(s, unconfirmed)?)
+    let out = archive_agents(mut s, "DispatchDesk", request.seq, .AllFinished, Set.new(), 100.0, 20)?
+    assert out.archived.len() == 1
+    assert out.archived[0] == done
+    assert skipped_for(out, queued) == "has an active turn"
+    assert skipped_for(out, blocked) == "is blocked, not finished"
+    assert skipped_for(out, locked) == "has an active file lock"
+    assert skipped_for(out, waiting) == "is waiting for an operator answer"
+    assert skipped_for(out, work) == "has a queued message"
+    assert skipped_for(out, "Alpha").is_empty()
+    let named = say(mut s, "You", "named", "hide alpha and Nobody", .None)?
+    let external = archive_agents(mut s, "DispatchDesk", named, .Named(["Alpha", "Nobody"]), Set.new(), 100.0, 20)?
+    assert skipped_for(external, "Alpha") == "not a managed agent created by this station"
+    assert skipped_for(external, "Nobody") == "agent not found"
+
+    // An answer from the operator releases the agent that waited for it.
+    let card = forward_private(mut s, "DispatchDesk", question, "You", .None, 100.0)?
+    assert skipped_for(archive_agents(mut s, "DispatchDesk", request.seq, .AllFinished, Set.new(), 100.0, 20)?, waiting) ==
+        "is waiting for an operator answer"
+    let _ = operator_answer_question(mut s, "You", card.seq, "answer", "Yes", 100.0)?
+    let .Some(answer) = managed_next_private(s, waiting)? else { assert false; return }
+    managed_ack_private(mut s, waiting, answer.seq)?
+    let later = archive_agents(mut s, "DispatchDesk", request.seq, .AllFinished, Set.new(), 116.0, 20)?
+    assert later.archived.contains(waiting)
+    assert later.archived.contains(locked)
+}
+
+test "archive hides the foreground agent and its private chats while keeping history" {
+    let s = archive_fixture()?
+    let a = idle_agent(mut s, "qa", "done")?
+    let _ = say(mut s, a, "history", "history remains", .None)?
+    let request = operator_request_archive_finished(mut s, "You", ALL_REQUEST, 100.0)?
+    let delivery = publish(mut s, "DispatchDesk", "earlier", "old instruction", .Some(a.clone()), .None, 100.0)?
+    let _ = ack(mut s, a, delivery.seq, .Some("DispatchDesk"))?
+    let shown = operator_snapshot(s, 105.0, 10)?
+    assert shown.private_messages.any({ row => row.sender == a })
+    assert shown.private_messages.any({ row => row.recipient == a })
+    assert shown.public.agents.any({ row => row.id == a && row.lifecycle == .Some("done") })
+    let _ = archive_agents(mut s, "DispatchDesk", request.seq, .AllFinished, Set.new(), 100.0, 20)?
+    let active = operator_snapshot(s, 105.0, 10)?
+    assert !active.public.agents.any({ row => row.id == a })
+    assert !active.private_messages.any({ row => row.sender == a || row.recipient == a })
+    assert active.chat.any({ row => row.seq == request.seq })
+    unarchive_for_managed_turn(mut s, a)
+    let restored = operator_snapshot(s, 105.0, 10)?
+    assert restored.private_messages.any({ row => row.sender == a && row.body == "history remains" })
+    assert restored.private_messages.any({ row => row.seq == delivery.seq && row.acknowledged })
+    let public = public_snapshot(s, 105.0, 10)?
+    assert public.agents[0].id == "DispatchDesk"
+    assert public.agents.any({ row => row.id == a && row.parent == .Some("DispatchDesk") })
+    assert !public.agents.any({ row => row.role == "operator" })
+    assert !public.agents.any({ row => row.responsibility.is_some() || row.task_id.is_some() || row.lifecycle.is_some() })
+}
+
+// Observed on the reference. Archiving and question retirement read the same
+// message differently.
+test "archive verifies a completion in any letter case after spaces only" {
+    for (body, verified) in [("DONE | x", true), ("done | x", true), ("  Done | x", true), ("\tDONE | x", false),
+        ("RESULT | x", false)] {
+        let s = archive_fixture()?
+        let a = launched_owner(mut s, "setup")?
+        let _ = say(mut s, a, "report", body, .Some("setup"))?
+        assert complete_root(mut s, "DispatchDesk", "setup", a)
+        let _ = declare_status(mut s, a, "done")?
+        let source = say(mut s, "You", "archive", "archive $a", .None)?
+        let result = finished(mut s, source)?
+        assert result.archived.contains(a) == verified
+        assert verified || skipped_for(result, a) == "has no verified completion for its task"
+    }
+}
+
+test "the operator archives agents in any state by name or all at once" {
+    for named in [true, false] {
+        let s = archive_fixture()?
+        let owner = launched_owner(mut s, "open")?
+        set_managed_status(mut s, owner, "running")?
+        let queued = idle_agent(mut s, "queued", "queued")?
+        let blocked = idle_agent(mut s, "blocked", "blocked")?
+        let locked = idle_agent(mut s, "locked", "done")?
+        let _ = reserve_many(mut s, locked, ["fixture.txt"], 15, 100.0)?
+        let waiting = idle_agent(mut s, "waiting", "done")?
+        let _ = say(mut s, waiting, "question", "QUESTION | needs an answer", .Some("waiting"))?
+        let everyone: Vec<str> = [owner.clone(), queued, blocked, locked, waiting]
+        let source = say(mut s, "You", "archive", "archive ${std.text.join(everyone, ", ")}", .None)?
+        let turns: Set<str> = Set.new()
+        let _ = turns.insert(owner.clone())
+        let messages = s.history.len()
+        let out = archive_agents(mut s, "DispatchDesk", source, if named { .Named(everyone.clone()) } else { .All }, turns, 100.0, 20)?
+        assert out.skipped.is_empty() && out.archived.len() == 5 && out.unfinished.len() == 5
+        for id in everyone { assert s.archived_agents.contains(id) }
+        let shown = operator_snapshot(s, 105.0, 10)?
+        assert !shown.public.agents.any({ row => everyone.contains(row.id) })
+        assert shown.tasks.is_empty()
+        // Hiding stops nobody: the task stays open, the lock and the history stay.
+        assert dispatcher_task_cards(s, "DispatchDesk")?.any({ row => row.id == "open" && row.status != "done" })
+        assert s.history.len() == messages && s.bays.len() == 1
+        assert !(try declare_status(mut s, owner, "done")).is_ok()
+    }
+}
+
+test "an agent archived with open work returns only for new work" {
+    let s = archive_fixture()?
+    let owner = launched_owner(mut s, "open")?
+    let helper = allocate_child(mut s, owner, "worker", "tests", "open", 100.0)?
+    record_managed_launch(mut s, owner, helper, "open")?
+    let reminder = publish(mut s, "DispatchDesk", "permission-retry-1-1", "REQUEST | continue", .Some(owner.clone()), .Some("open"), 100.0)?
+    assert !brings_new_work(s, owner, reminder)?
+    let report = publish(mut s, helper, "report", "RESULT | tests pass", .Some(owner.clone()), .Some("open"), 100.0)?
+    assert !brings_new_work(s, owner, report)?
+    let work = publish(mut s, owner, "work", "REQUEST | test more", .Some(helper.clone()), .Some("open"), 100.0)?
+    assert brings_new_work(s, helper, work)?
+    let source = operator_followup(mut s, "You", "open", "more", "One more change", 100.0)?
+    let updates = s.history.filter({ row => row.request_id.starts_with("followup-${source.seq}-") })
+    assert updates.len() == 1 && brings_new_work(s, owner, updates[0])?
+}
+
+test "an unfinished task leaves with its last agent and returns with new work" {
+    let s = archive_fixture()?
+    let owner = launched_owner(mut s, "open")?
+    let helper = allocate_child(mut s, owner, "worker", "tests", "open", 100.0)?
+    record_managed_launch(mut s, owner, helper, "open")?
+    let source = say(mut s, "You", "archive", "archive $owner and $helper", .None)?
+    assert archive(mut s, source, owner)?.archived.contains(owner)
+    assert operator_tasks(s, "You")?.len() == 1
+    assert archive(mut s, source, helper)?.archived.contains(helper)
+    assert operator_tasks(s, "You")?.is_empty()
+    unarchive_for_managed_turn(mut s, owner)
+    assert operator_tasks(s, "You")?.len() == 1
+
+    assert archive(mut s, source, owner)?.archived.contains(owner)
+    assert operator_tasks(s, "You")?.is_empty()
+    let _ = operator_followup(mut s, "You", "open", "more", "One more change", 100.0)?
+    assert operator_tasks(s, "You")?.len() == 1
+    unarchive_for_managed_turn(mut s, owner)
+
+    // A task whose agent failed has no work left to return with.
+    block_owned_root_tasks(mut s, owner, 100.0)?
+    assert archive(mut s, source, owner)?.archived.contains(owner)
+    assert operator_tasks(s, "You")?.is_empty()
+}
+
+test "an archived agent reads only private channels" {
+    let s = archive_fixture()?
+    let owner = launched_owner(mut s, "task-1")?
+    let request = publish(mut s, "You", "archive-owner", "Archive $owner", .Some("DispatchDesk"), .None, 100.0)?
+    let _ = publish(mut s, "DispatchDesk", "global-note", "Everyone", .None, .None, 100.0)?
+    let note = say_to(mut s, owner)?
+    let everything: Search = .{ peer: .None, query: .None, sender: .None, task_id: .None, before_seq: .None, limit: 10 }
+    assert read(s, owner, .None, 10)?.messages.len() == 1
+    assert pending_events(mut s, owner, 100.0)?.len() == 2
+
+    assert archive(mut s, request.seq, owner)?.archived == [owner.clone()]
+    assert !(try read(s, owner, .None, 10)).is_ok()
+    assert !(try search(s, owner, everything)).is_ok()
+    assert hook_notice(mut s, owner, "session", .None, false)?.messages.is_empty()
+    assert read(s, owner, .Some("DispatchDesk"), 10)?.messages.len() == 1
+    let events = pending_events(mut s, owner, 100.0)?
+    assert events.len() == 1 && events[0].seq == note
+
+    unarchive_for_managed_turn(mut s, owner)
+    assert read(s, owner, .None, 10)?.messages.len() == 1
+    assert hook_notice(mut s, owner, "session", .None, false)?.messages.len() == 1
+}
+
+priv fn say_to(mut s: Station, id: str) -> u64 fails { Error } {
+    publish(mut s, "DispatchDesk", "private-note", "INFO | Only for you", .Some(id.clone()), .None, 100.0)?.seq
+}
+
+/// Archive `count` new idle agents one by one, oldest first.
+priv fn archive_idle(mut s: Station, prefix: str, count: u64) -> Vec<str> fails { Error } {
+    let ids: Vec<str> = []
+    for i in 0..count {
+        let id = idle_agent(mut s, "$prefix-$i", "idle")?
+        let source = say(mut s, "You", "archive-$prefix-$i", "archive $id", .None)?
+        assert archive(mut s, source, id)?.archived == [id.clone()]
+        ids.push(id)
+    }
+    ids
+}
+
+test "the archive keeps 20 agents and removes the oldest finished ones" {
+    let s = archive_fixture()?
+    let busy = launched_owner(mut s, "open")?
+    let hide = say(mut s, "You", "hide", "archive $busy", .None)?
+    assert archive(mut s, hide, busy)?.removed.is_empty()
+    let ids = archive_idle(mut s, "old", 19)?
+    // Leaving and returning makes an agent the newest and keeps the others in order.
+    unarchive_for_managed_turn(mut s, ids[0])
+    let again = say(mut s, "You", "again", "archive ${ids[0]}", .None)?
+    assert archive(mut s, again, ids[0])?.removed.is_empty()
+
+    let next = idle_agent(mut s, "next", "idle")?
+    let source = say(mut s, "You", "next", "archive $next", .None)?
+    // The oldest one still owns an open task, so the next one goes.
+    assert archive(mut s, source, next)?.removed == [ids[1].clone()]
+    assert !stopped_managed(s, busy) && stopped_managed(s, ids[1]) && !stopped_managed(s, ids[2])
+    let last = idle_agent(mut s, "last", "idle")?
+    let more = say(mut s, "You", "last", "archive $last", .None)?
+    assert archive(mut s, more, last)?.removed == [ids[2].clone()]
+}
+
+test "an archived parent is removed only after its children" {
+    let s = archive_fixture()?
+    let lead = idle_agent(mut s, "lead", "idle")?
+    let child = allocate_child(mut s, lead, "worker", "part", "lead", 100.0)?
+    record_managed_launch(mut s, lead, child, "lead")?
+    set_managed_status(mut s, child, "idle")?
+    let hide = say(mut s, "You", "hide", "archive $lead", .None)?
+    let _ = archive(mut s, hide, lead)?
+    let ids = archive_idle(mut s, "old", 20)?
+    assert !stopped_managed(s, lead) && stopped_managed(s, ids[0])
+    let _ = archive(mut s, say(mut s, "You", "child", "archive $child", .None)?, child)?
+    assert !stopped_managed(s, lead) && stopped_managed(s, ids[1])
+}
+
+test "a removed agent gets no more messages and keeps its history" {
+    let s = archive_fixture()?
+    let owner = launched_owner(mut s, "closed")?
+    let _ = say(mut s, owner, "done", "DONE | built", .Some("closed"))?
+    set_managed_status(mut s, owner, "done")?
+    let hide = say(mut s, "You", "hide", "archive $owner", .None)?
+    let _ = archive(mut s, hide, owner)?
+    let _ = archive_idle(mut s, "old", 20)?
+    assert stopped_managed(s, owner)
+    let messages = s.history.len()
+    assert !(try operator_followup(mut s, "You", "closed", "update", "one more thing", 100.0)).is_ok()
+    assert !(try publish(mut s, "DispatchDesk", "direct", "REQUEST | more", .Some(owner.clone()), .None, 100.0)).is_ok()
+    assert s.history.len() == messages
+    assert !operator_snapshot(s, 105.0, 10)?.public.agents.any({ row => row.id == owner })
+    assert search(s, "DispatchDesk", Search { peer: .Some(owner.clone()), query: .Some("built") })?.messages.len() == 1
+}

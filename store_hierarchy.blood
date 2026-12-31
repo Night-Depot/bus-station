@@ -1,0 +1,243 @@
+namespace bus_station.store
+
+@derive(std.Json)
+priv struct Responsibility {
+    parent: Option<str>
+    scope: str
+    task_id: str
+    status: str
+    managed: bool
+}
+
+@derive(std.Json)
+pub struct ResponsibilityRow {
+    pub id: str
+    pub role: str
+    pub parent: Option<str>
+    pub responsibility: Option<str>
+    pub task_id: Option<str>
+    pub status: Option<str>
+    pub managed: bool
+    pub online: bool
+}
+
+@derive(std.Json)
+pub struct ResponsibilityUpdate {
+    pub id: str
+    pub responsibility: str
+    pub task_id: str
+}
+
+@derive(std.Json)
+pub struct StatusUpdate {
+    pub status: str
+}
+
+pub fn responsibility_directory(s: Station, now: f64) -> Vec<ResponsibilityRow> {
+    let rows: Vec<ResponsibilityRow> = []
+    for person in agents(s, now) {
+        if person.role == "operator" {
+            continue
+        }
+        let row = ResponsibilityRow {
+            id: person.id.clone(),
+            role: person.role.clone(),
+            parent: .None,
+            responsibility: .None,
+            task_id: .None,
+            status: .None,
+            managed: false,
+            online: person.online,
+        }
+        if s.responsibilities.lookup(person.id) is .Some(defined) {
+            row.parent = defined.parent.clone()
+            row.responsibility = .Some(defined.scope.clone())
+            row.task_id = .Some(defined.task_id.clone())
+            row.status = .Some(defined.status.clone())
+            row.managed = defined.managed
+        }
+        rows.push(move row)
+    }
+    rows.sort_by { a, b =>
+        if a.role == b.role { std.text.cmp(a.id, b.id) } else { std.text.cmp(a.role, b.role) }
+    }
+    rows
+}
+
+priv fn validate_responsibility(scope: str, task: str) fails { Error } {
+    if scope.trim().is_empty() || scope.len() > 256 || has_control(scope) {
+        fail Error { message: "responsibility must be one line, at most 256 bytes" }
+    }
+    validate_task_id(.Some(task.clone()))?
+}
+
+pub fn set_responsibility(mut s: Station, id: str, scope: str, task: str)
+    -> ResponsibilityUpdate fails { Error } {
+    let _ = agent(s, id)?
+    validate_responsibility(scope, task)?
+    let row = s.responsibilities.lookup(id) ?? Responsibility {
+        parent: .None, scope: "", task_id: "", status: "ready", managed: false,
+    }
+    row.scope = scope.clone()
+    row.task_id = task.clone()
+    s.responsibilities.insert(id.clone(), move row)
+    ResponsibilityUpdate { id: id.clone(), responsibility: scope.clone(), task_id: task.clone() }
+}
+
+pub fn can_spawn(s: Station, id: str, child_role: str) fails { Error } {
+    let role = agent(s, id)?.role
+    let allowed = match role {
+        "dispatcher" => child_role == "manager" || child_role == "orchestrator",
+        "manager" => child_role == "orchestrator",
+        "orchestrator" => child_role == "worker",
+        _ => false,
+    }
+    if !allowed {
+        fail Error { message: "role cannot spawn requested child" }
+    }
+}
+
+/// Host entry. Verify managed approval and launch eligibility before calling it.
+pub fn allocate_child(mut s: Station, parent: str, role: str, scope: str, task: str, now: f64)
+    -> str fails { Error } {
+    can_spawn(s, parent, role)?
+    validate_responsibility(scope, task)?
+    let start = work_to_start(s, parent)?
+    let child = allocate_name(mut s, role, now)?
+    s.responsibilities.insert(child.clone(), Responsibility {
+        parent: .Some(parent.clone()),
+        scope: scope.clone(),
+        task_id: task.clone(),
+        status: "queued",
+        managed: true,
+    })
+    // Global notices are delivered to agents already allocated when posted.
+    let index = s.history.len()
+    while index > 0 {
+        index -= 1
+        if is_operator_broadcast(s.history[index]) {
+            s.cursors.insert("$child:global", s.history[index].seq)
+            break
+        }
+    }
+    start_work(mut s, start)
+    child
+}
+
+pub fn owns_child(s: Station, id: str, child: str) -> bool {
+    if s.responsibilities.lookup(child) is .Some(row) {
+        return row.parent is .Some(parent) && parent == id
+    }
+    false
+}
+
+pub fn parent_identity(s: Station, id: str) -> Option<str> {
+    if s.responsibilities.lookup(id) is .Some(row) {
+        return row.parent.clone()
+    }
+    .None
+}
+
+pub fn is_managed(s: Station, id: str) -> bool {
+    if s.responsibilities.lookup(id) is .Some(row) {
+        return row.managed
+    }
+    false
+}
+
+pub fn mark_managed(mut s: Station, id: str) fails { Error } {
+    let _ = agent(s, id)?
+    if s.responsibilities.lookup(id) is .Some(row) {
+        row.managed = true
+        s.responsibilities.insert(id.clone(), move row)
+    }
+}
+
+pub fn set_managed_status(mut s: Station, id: str, status: str) fails { Error } {
+    let _ = agent(s, id)?
+    let valid = match status {
+        "queued" => true,
+        "running" => true,
+        "idle" => true,
+        "blocked" => true,
+        "done" => true,
+        "stopped" => true,
+        _ => false,
+    }
+    if !valid {
+        fail Error { message: "invalid status" }
+    }
+    if s.responsibilities.lookup(id) is .Some(row) {
+        row.status = status.clone()
+        s.responsibilities.insert(id.clone(), move row)
+    }
+}
+
+pub fn declare_status(mut s: Station, id: str, status: str) -> StatusUpdate fails { Error } {
+    if status != "blocked" && status != "done" && status != "idle" {
+        fail Error { message: "agent status must be blocked, done, or idle" }
+    }
+    if status == "done" {
+        for row in s.routes.values_view() {
+            if row.owner == .Some(id.clone()) && (row.status == .Assigned || row.status == .Started) {
+                fail Error {
+                    message: "task ${row.task_id} is still open: send its dispatcher a private message starting with 'DONE |' under that task_id, then set done; RESULT does not complete a task",
+                }
+            }
+        }
+    }
+    set_managed_status(mut s, id, status)?
+    StatusUpdate { status: status.clone() }
+}
+
+/// Internal managed-host delivery. This is never presented in the worker MCP
+/// tool list, event stream, or project hook. It is consumed by the supervisor.
+pub fn managed_next_private(s: Station, id: str) -> Option<Message> fails { Error } {
+    let recipient = agent(s, id)?
+    if !is_managed(s, id) {
+        fail Error { message: "identity is not managed" }
+    }
+    for row in s.history {
+        if row.sender == id || row.channel != pair(row.sender, id) {
+            continue
+        }
+        let sender = agent(s, row.sender)?
+        if !private_allowed(s, id, row.sender, recipient.role, sender.role) {
+            continue
+        }
+        let cursor = s.cursors.lookup("$id:${row.channel}") ?? 0
+        if row.seq > cursor {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+pub fn managed_ack_private(mut s: Station, id: str, seq: u64) fails { Error } {
+    if managed_next_private(s, id)? is .Some(next) {
+        if next.seq == seq {
+            s.cursors.insert("$id:${next.channel}", seq)
+            return
+        }
+    }
+    fail Error { message: "not the next managed delivery" }
+}
+
+/// Only host-published notices wake managed agents. The MCP publish tools
+/// reserve this request ID prefix for the host.
+pub fn is_operator_broadcast(msg: Message) -> bool {
+    msg.channel == "global" && msg.sender == "DispatchDesk" &&
+        msg.request_id.starts_with("operator-broadcast-")
+}
+
+/// An archived agent is not woken for Global Chat. Its cursor stays, so it gets
+/// the missed notices if new work brings it back.
+pub fn managed_next_broadcast(s: Station, id: str) -> Option<Message> {
+    if s.archived_agents.contains(id) { return .None }
+    let cursor = s.cursors.lookup("$id:global") ?? 0
+    for index in cursor..s.history.len() {
+        let msg = s.history[index]
+        if is_operator_broadcast(msg) { return .Some(msg.clone()) }
+    }
+    .None
+}

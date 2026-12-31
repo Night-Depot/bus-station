@@ -1,0 +1,74 @@
+namespace bus_station
+
+test "manual CLI keeps role defaults and tool arguments" {
+    let inv = parse_args(["call", "--agent", "Express", "read_messages", "--args", "{}"])?
+    assert inv.command == "call"
+    assert inv.tool == "read_messages"
+    assert inv.port == 8766
+    assert invocation_role(inv) == "worker"
+    assert invocation_value(inv, "args") == "{}"
+}
+
+test "invalid identity, bounds and conflicting start options fail" {
+    assert (try parse_args(["connect", "--agent", "Bad/Agent"])).is_err()
+    assert (try parse_args(["watch", "--agent", "Express", "--interval", "0"])).is_err()
+    assert (try parse_args(["connect", "--start", "--agent", "Express"])).is_err()
+    assert (try parse_args(["connect", "--port", "0"])).is_err()
+    assert (try parse_args(["serve", "--port", "65536"])).is_err()
+    assert (try parse_args(["serve", "--port", "0"])).is_ok()
+}
+
+test "preview watch and dashboard watch are distinct" {
+    let preview = parse_args(["--watch"])?
+    assert preview.command == "launch" && invocation_has(preview, "watch")
+    let dashboard = parse_args(["dashboard", "--watch", "3"])?
+    assert dashboard.command == "dashboard" && invocation_num(dashboard, "watch", 0) == 3
+    let events = parse_args(["watch", "--agent", "Express"])?
+    assert events.command == "watch" && !invocation_has(events, "watch")
+}
+
+test "hook config is project-scoped output with quoted paths and client-specific status" {
+    let options = parse_args(["hook-config", "--client", "claude", "--role", "orchestrator", "--peer", "Beta", "--peer", "Gamma"])?
+    let payload = hook_config_text(options, "/tmp/a b's binary")
+    let doc = std.json.Value.parse(payload)?
+    let post = doc.get("hooks")?.get("PostToolUse")?.at(0)?
+    assert post.get("matcher")?.as_str() == .Some(".*")
+    let hook = post.get("hooks")?.at(0)?
+    let command = hook.get("command")?.as_str() ?? ""
+    assert command == "'/tmp/a b'\"'\"'s binary' hook --role 'orchestrator' --peer 'Beta' --peer 'Gamma'"
+    assert (try hook.get("statusMessage")).is_err()
+    let codex = parse_args(["hook-config", "--client", "codex"])?
+    let codex_doc = std.json.Value.parse(hook_config_text(codex, "/tmp/bus-station"))?
+    assert codex_doc.get("hooks")?.get("SessionStart")?.at(0)?.get("hooks")?.at(0)?.get("statusMessage")?.as_str() == .Some("Checking Bus Station")
+}
+
+test "a launch and a served station take the ordinary options" {
+    let bare = parse_args([])?
+    assert bare.command == "launch" && bare.port == 8874
+    let launched = station_options(parse_args(["--managed", ".", "--dispatcher-model", "opus"])?)
+    assert launched.port == 8874 && launched.dashboard && launched.refresh == 2 && !launched.watch
+    assert launched.managed == .Some(".") && launched.dispatcher_model == .Some("opus")
+    let served = station_options(parse_args(["serve", "--managed", "/tmp/project", "--no-dashboard", "--refresh", "9", "--integration-root", "/tmp/other"])?)
+    assert served.port == 8766 && !served.dashboard && served.refresh == 9
+    assert served.managed == .Some("/tmp/project") && served.integration_root == .Some("/tmp/other")
+    assert (try parse_args(["serve", "--dispatcher-model", "opus"])).is_err()
+}
+
+test "managed watch takes the reference model names and needs a workspace" {
+    let inv = parse_args(["--watch", "--managed", "/tmp/project", "--dispatcher-model", "sonnet", "--port", "0"])?
+    assert inv.command == "launch" && inv.port == 0
+    assert invocation_value(inv, "managed") == "/tmp/project"
+    assert invocation_value(inv, "dispatcher-model") == "sonnet"
+    assert (try parse_args(["--watch", "--managed", "."])).is_ok()
+    assert (try parse_args(["--watch", "--managed"])).is_err()
+    assert (try parse_args(["--watch", "--dispatcher-model", "sonnet"])).is_err()
+    assert (try parse_args(["--watch", "--managed", ".", "--dispatcher-model", "codex:other"])).is_err()
+}
+
+test "every command refuses a database file and says why" {
+    for command in ["", "serve ", "dashboard ", "search ", "hook ", "hook-config ", "--watch --managed . "] {
+        assert (try parse_args("$command--db a.db".split(" "))).is_err()
+    }
+    let refused = try parse_args(["serve", "--db", "a.db"])
+    assert refused is .Err(problem) && problem.message.starts_with("--db is not supported") && problem.message.contains("only in RAM")
+}

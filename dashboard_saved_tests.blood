@@ -1,0 +1,24 @@
+namespace bus_station.dashboard
+
+test "a saved screen is the same after its restore" {
+    let screen = start(managed())
+    screen.view = .Feedback { id: "r", revision: "2" }
+    screen.history = [Place { view: .Private { first: "A", second: "B" }, offset: 3 }]
+    let _ = screen.expanded.insert(9)
+    screen.offset = 4
+    screen.follow = false
+    screen.draft = Draft { text: "two\nlines", caret: 5 }
+    screen.chat_draft = Draft { text: "chat", caret: 1 }
+    screen.notes = [(.Feedback { id: "q", revision: "1" }, Draft.new("note"))]
+    screen.task = .Some("task")
+    screen.question = .Some(7)
+    screen.error = "refused"
+    screen.restored = 2
+    screen.dropped = true
+    let text = std.json.encode(screen.save())
+    let next = start(managed())
+    assert std.json.encode(next.save()) != text
+    next.restore(std.json.decode<SavedScreen>(text)?)
+    assert std.json.encode(next.save()) == text
+    assert next.draft.caret == 5
+}

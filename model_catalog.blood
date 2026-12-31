@@ -1,0 +1,268 @@
+/// The models that the local CLIs report. Only their catalog handshakes are
+/// used, so asking for the list sends no user turn.
+namespace bus_station.model_config
+
+priv const LISTING_NS: u64 = 5_000_000_000
+priv const LISTING_BYTES: u64 = 2 * 1024 * 1024
+priv const MAX_PAGES: u64 = 8
+
+@derive(std.Json)
+pub struct Listed {
+    pub model: Model,
+    pub label: str,
+}
+
+@derive(std.Json)
+pub struct Catalog {
+    pub models: Vec<Listed>,
+    pub note: str,
+    claude_reported: bool,
+    codex_reported: bool,
+}
+
+/// Claude's own aliases, before anything was reported.
+priv fn aliases() -> Vec<Listed> {
+    let rows: Vec<Listed> = []
+    for id in ["haiku", "sonnet", "opus"] {
+        let model = Model { provider: .Claude, id: id.clone() }
+        rows.push(Listed { label: model.label(), model })
+    }
+    rows
+}
+
+pub fn Catalog.builtin() -> Catalog {
+    Catalog { models: aliases(), note: "Built-in Claude aliases · account catalog not verified", claude_reported: false, codex_reported: false }
+}
+
+pub fn Catalog.of(claude: Option<Vec<Listed>>, codex: Option<Vec<Listed>>) -> Catalog {
+    let note = if claude.is_some() && codex.is_some() {
+        "Catalogs reported by Claude and Codex"
+    } else if claude.is_some() {
+        "Claude catalog loaded · Codex unavailable"
+    } else if codex.is_some() {
+        "Codex catalog loaded · Claude catalog unavailable"
+    } else {
+        "Catalogs unavailable · showing built-in Claude aliases"
+    }
+    let models = claude.clone() ?? aliases()
+    models.append_cloned(codex.clone() ?? [])
+    Catalog { models: move models, note: note.clone(), claude_reported: claude.is_some(), codex_reported: codex.is_some() }
+}
+
+pub fn Catalog.find(catalog: Catalog, model: Model) -> Option<Listed> {
+    for row in catalog.models {
+        if row.model.provider == model.provider && row.model.id == model.id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+pub fn inside(value: std.json.Value, path: Vec<str>) -> std.json.Value {
+    let found = value.clone()
+    for key in path { found = found.get(key) ?? .Null }
+    found
+}
+
+/// The usable rows of one catalog answer.
+priv fn catalog_rows(answer: std.json.Value, provider: bus_station.managed_provider.Provider) -> Vec<Listed> {
+    let claude = provider is .Claude
+    let list = inside(answer, if claude { ["response", "response", "models"] } else { ["result", "data"] })
+    let rows: Vec<Listed> = []
+    for i in 0..list.len() {
+        let row = list.at(i) ?? .Null
+        let id = (row.get(if claude { "value" } else { "model" }) ?? .Null).as_str() ?? ""
+        if !bus_station.managed_provider.valid_model(id) || ((row.get("hidden") ?? .Null).as_bool() ?? false) { continue }
+        let known = false
+        for old in rows {
+            if old.model.id == id { known = true }
+        }
+        if known { continue }
+        let label = ""
+        let count: u64 = 0
+        for ch in ((row.get("displayName") ?? .Null).as_str() ?? id).chars() {
+            if ch < 32 || (ch >= 127 && ch <= 159) || count == 100 { continue }
+            if std.text.Char.check(ch) is .Some(char) { std.text.push_char(mut label, char) }
+            count += 1
+        }
+        rows.push(Listed { model: Model { provider, id }, label: move label })
+    }
+    rows
+}
+
+priv linear struct Listing {
+    child: std.sys.IoChild,
+    provider: bus_station.managed_provider.Provider,
+    output: std.bytes.Bytes,
+    // Where the first line starts that was not read yet.
+    at: u64,
+    page: u64,
+    models: Vec<Listed>,
+}
+
+priv enum Answer {
+    Waiting,
+    Listed(Vec<Listed>),
+    Unavailable,
+}
+
+priv fn listing_command(provider: bus_station.managed_provider.Provider, root: str) -> std.sys.Command {
+    let cmd = std.sys.command(if provider is .Claude { "claude" } else { "codex" })
+    cmd.cwd = root.clone()
+    cmd.args = if provider is .Claude {
+        ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+            "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}"]
+    } else {
+        ["app-server", "--listen", "stdio://"]
+    }
+    cmd
+}
+
+pub fn say(mut child: std.sys.IoChild, line: str) fails { std.sys.IoError } {
+    let text: [u8] = "$line\n"
+    let sent: u64 = 0
+    // Requests are short and the pipe is empty, so this never waits.
+    while sent < text.len { sent += child.write_some(text[sent..text.len])? }
+}
+
+/// Start a local CLI that talks in JSON lines, with its first request.
+pub fn open_conversation(cmd: std.sys.Command, first: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let child = std.sys.spawn_io(cmd, .{
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }) catch { std.sys.IoError { .. } => return .None }
+    if (try say(mut child, first)).is_err() {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    .Some(move child)
+}
+
+pub fn codex_initialize() -> str {
+    "{\"id\":0,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"bus-station\",\"version\":\"${bus_station.VERSION}\"}}}"
+}
+
+priv fn open_listing(provider: bus_station.managed_provider.Provider, root: str) -> Option<Listing> needs { std.sys.Process } {
+    let first = if provider is .Claude {
+        "{\"type\":\"control_request\",\"request_id\":\"catalog\",\"request\":{\"subtype\":\"initialize\"}}"
+    } else {
+        codex_initialize()
+    }
+    match open_conversation(listing_command(provider, root), first) {
+        .Some(child) => .Some(Listing { child: move child, provider, output: std.bytes.Bytes.new(), at: 0, page: 0, models: [] }),
+        .None => .None,
+    }
+}
+
+priv fn answer_line(mut listing: Listing, line: str) -> Answer needs { std.sys.Process } fails { std.sys.IoError } {
+    let value = std.json.Value.parse(line) ?? .Null
+    if listing.provider is .Claude {
+        if inside(value, ["response", "request_id"]).as_str() == .Some("catalog") { return .Listed(catalog_rows(value, .Claude)) }
+        return .Waiting
+    }
+    if (value.get("id") ?? .Null).as_u64() != .Some(listing.page) || (value.get("method") ?? .Null).as_str().is_some() { return .Waiting }
+    if (value.get("result") ?? .Null).is_null() { return .Unavailable }
+    let cursor: Option<str> = .None
+    if listing.page == 0 {
+        say(mut listing.child, "{\"method\":\"initialized\",\"params\":{}}")?
+    } else {
+        for row in catalog_rows(value, .Codex) {
+            let known = false
+            for old in listing.models {
+                if old.model.id == row.model.id { known = true }
+            }
+            if !known { listing.models.push(row.clone()) }
+        }
+        cursor = inside(value, ["result", "nextCursor"]).as_str()
+        if cursor.is_none() { return .Listed(listing.models.clone()) }
+    }
+    listing.page += 1
+    if listing.page > MAX_PAGES { return .Unavailable }
+    let more = if cursor is .Some(text) { ",\"cursor\":${std.json.encode(text)}" } else { "" }
+    say(mut listing.child, "{\"id\":${listing.page},\"method\":\"model/list\",\"params\":{\"limit\":100$more}}")?
+    .Waiting
+}
+
+/// The complete lines that a CLI has said since the last call, without waiting
+/// for more, and whether nothing can follow them.
+pub fn read_lines(mut child: std.sys.IoChild, mut output: std.bytes.Bytes, mut at: u64) -> (Vec<str>, bool)
+    fails { std.sys.IoError, std.Malformed } {
+    let ended = false
+    loop {
+        let got = child.read_stdout_within(mut output, 0) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break,
+            err => fail err,
+        }
+        if got == 0 || output.len() > LISTING_BYTES {
+            ended = true
+            break
+        }
+    }
+    let lines: Vec<str> = []
+    loop {
+        let end = at
+        while end < output.len() && output.byte(end) != '\n' { end += 1 }
+        if end == output.len() { break }
+        lines.push(std.bytes.to_str(output.view_of()[at..end])?)
+        at = end + 1
+    }
+    (move lines, ended)
+}
+
+priv fn poll_listing(mut listing: Listing) -> Answer needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let (lines, ended) = read_lines(mut listing.child, mut listing.output, mut listing.at)?
+    for line in lines {
+        let answer = answer_line(mut listing, line)?
+        if !(answer is .Waiting) { return answer }
+    }
+    if ended { .Unavailable } else { .Waiting }
+}
+
+priv fn close_listing(move listing: Option<Listing>) needs { std.sys.Process } {
+    match move listing {
+        .Some(open) => {
+            let Listing { child, .. } = open
+            std.sys.IoChild.abort(move child)
+        },
+        .None => (),
+    }
+}
+
+/// Both CLIs asked at once.
+pub linear struct Discovery {
+    priv claude: Option<Listing>,
+    priv codex: Option<Listing>,
+    priv found_claude: Option<Vec<Listed>>,
+    priv found_codex: Option<Vec<Listed>>,
+    priv deadline: u64,
+}
+
+pub fn Discovery.start(root: str, now: u64) -> Discovery needs { std.sys.Process } {
+    Discovery {
+        claude: open_listing(.Claude, root), codex: open_listing(.Codex, root),
+        found_claude: .None, found_codex: .None, deadline: now + LISTING_NS,
+    }
+}
+
+priv fn step_listing(mut slot: Option<Listing>, mut found: Option<Vec<Listed>>, late: bool) needs { std.sys.Process } {
+    let .Some(listing) = std.mem.take(mut slot) else { return }
+    let answer: Answer = if late { .Unavailable } else { poll_listing(mut listing) ?? .Unavailable }
+    if answer is .Waiting {
+        close_listing(std.mem.replace(mut slot, .Some(move listing)))
+        return
+    }
+    if answer is .Listed(rows) && !rows.is_empty() { found = .Some(rows.clone()) }
+    close_listing(.Some(move listing))
+}
+
+/// The catalog once both CLIs have answered or run out of time.
+pub fn Discovery.step(mut discovery: Discovery, now: u64) -> Option<Catalog> needs { std.sys.Process } {
+    let late = now >= discovery.deadline
+    step_listing(mut discovery.claude, mut discovery.found_claude, late)
+    step_listing(mut discovery.codex, mut discovery.found_codex, late)
+    if discovery.claude.is_some() || discovery.codex.is_some() { return .None }
+    .Some(Catalog.of(discovery.found_claude, discovery.found_codex))
+}
+
+pub fn Discovery.close(move discovery: Discovery) needs { std.sys.Process } {
+    let Discovery { claude, codex, .. } = discovery
+    close_listing(move claude)
+    close_listing(move codex)
+}

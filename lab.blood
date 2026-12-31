@@ -1,0 +1,107 @@
+namespace bus_station
+
+/// The operator screen over a synthetic station: no listener, agent or model.
+/// `reactive` answers what the operator does, `live` adds activity.
+pub fn run_lab(live: bool, reactive: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.sys.Tty, std.os.Libc }
+    fails { CliError, std.sys.IoError, std.os.Errno, bus_station.store.Error } {
+    if !is_terminal(0) || !is_terminal(1) { fail CliError { message: "UX lab requires an interactive terminal" } }
+    let app = bus_station.protocol.StationApp.new("", "lab", "lab")
+    app.seed_lab(std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0)?
+    if reactive { app.seed_lab_approvals()? }
+    defer { app.close_lab() }
+    let label = if reactive { "TEST MODE · mock agents · no models" } else { "UX LAB · simulated · no models" }
+    let screen = bus_station.dashboard.Screen.new(true, label, app.model_settings(), bus_station.dashboard.color_enabled(), 1_000_000_000)
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer { std.sys.SignalWatcher.close(move signals) ?? () }
+    let terminal = bus_station.dashboard.Terminal.open()?
+    defer { terminal.close() }
+    let started = std.sys.Clock.now()
+    let previous = ""
+    let step: u64 = 0
+    let bucket: u64 = 0
+    let running = reactive
+    while keep_running(signals)? {
+        let wall = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+        let now = std.sys.Clock.now()
+        let quarter = (now - started) / 250_000_000
+        if quarter > step {
+            step = quarter
+            if running {
+                app.react_lab(step, wall) catch {
+                    bus_station.store.Error { message } => {
+                        running = false
+                        app.lab_failed(step, message, wall)
+                    },
+                    other => fail other,
+                }
+            }
+            if live && step / 20 > bucket && step / 20 <= 60 {
+                bucket = step / 20
+                app.tick_lab(bucket, wall)?
+            }
+        }
+        // Keys apply to what is open now, not to what was open when drawn.
+        screen.set_approvals(open_requests(mut app)?)
+        if screen.due(now) {
+            screen.load(std.json.encode(app.operator_snapshot(wall, std.u64.MAX)?), now)
+            if screen.prompted_agent() is .Some(agent) { screen.set_prompts(app.operator_prompts(agent)) }
+        }
+        screen.input(terminal.read()?, now)
+        if apply_events(mut app, mut screen, wall) { return }
+        let (cols, lines) = terminal.size()
+        let output = screen.draw(cols, lines, now)
+        if output != previous {
+            std.sys.Stdio.write_out(output)?
+            previous = move output
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Answers every request like one kind of service.
+priv struct FixtureApp { body: str }
+
+impl bus_station.transport.App for FixtureApp {
+    fn dispatch(mut app: FixtureApp, _connection: http.ConnId, _req: bus_station.transport.Request, _now: bus_station.transport.Time) -> bus_station.transport.Action {
+        .Reply(.{ status: if app.body.is_empty() { 404 } else { 200 }, headers: [.{ name: "content-type", value: "application/json" }], body: app.body.clone() })
+    }
+    fn tick(mut _app: FixtureApp, _now: bus_station.transport.Time) -> Vec<bus_station.transport.Delivery> { [] }
+    fn disconnected(mut _app: FixtureApp, _connection: http.ConnId, _now: bus_station.transport.Time) {}
+}
+
+priv fn serve_fixture(listener: std.os.Fd, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let host = bus_station.transport.Host.open(listener, FixtureApp { body: body.clone() })?
+    defer { host.close() }
+    while !std.tasks.scope_cancelled() { host.turn(20)? }
+    ""
+}
+
+priv fn refused_launch(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = bind_station_port(port) catch {
+        CliError { message } => return message.clone(),
+        other => fail other,
+    }
+    std.sys.Net.close_quiet(move fd)
+    "fixture port $port was not occupied"
+}
+
+/// What a launch prints when a station, a model server or an unrelated service
+/// holds its port. The listeners are loopback only, on ports the system picks.
+pub fn show_occupied_port() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    for (what, body) in [
+        ("a running Bus Station", "{\"captured_at\":0.0,\"agents\":[],\"reservations\":[],\"global_messages\":[]}"),
+        ("a model server, no station", "{\"models\":[]}"),
+        ("an unrelated service", ""),
+    ] {
+        let listener = bus_station.transport.listen(0)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let message = race {
+            refused_launch(port)?,
+            serve_fixture(listener, body)?,
+        }
+        std.sys.Stdio.write_out("TEST MODE · port held by $what\nbus-station: $message\n\n")?
+    }
+}

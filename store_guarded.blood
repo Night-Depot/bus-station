@@ -1,0 +1,11 @@
+namespace bus_station.store
+
+/// Validate the exact spelling and live generation used for guarded edits.
+pub fn guarded_path(station: Station, agent: str, path: str, generation: u64, now: f64) -> str fails { Error } {
+    let normalized = path_key(path)?
+    let lease = find_live_lease(station, agent, normalized.key, generation, now)?
+    if lease.path != normalized.display {
+        fail Error { message: "use exact reserved path" }
+    }
+    lease.path.clone()
+}

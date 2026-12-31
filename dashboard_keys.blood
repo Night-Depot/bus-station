@@ -1,0 +1,280 @@
+/// Decodes terminal input into keys. Terminals with the kitty protocol send Esc
+/// and Command chords as `CSI number ; modifiers u`; others send plain bytes.
+namespace bus_station.dashboard_keys
+
+@derive(Copy, Eq)
+pub enum Code {
+    Char(u32)
+    Enter
+    Esc
+    Tab
+    Backspace
+    Delete
+    Up
+    Down
+    Left
+    Right
+    PageUp
+    PageDown
+    Home
+    End
+}
+
+@derive(Copy, Eq)
+pub struct Key {
+    pub code: Code,
+    pub shift: bool = false,
+    pub alt: bool = false,
+    pub ctrl: bool = false,
+    pub command: bool = false,
+}
+
+@derive(Eq)
+pub enum Input {
+    Key { key: Key },
+    /// Pasted text, never key presses. Line breaks are newlines.
+    Paste { text: str },
+    /// The left button went down on this cell, counted from 0.
+    Click { x: u64, y: u64 },
+    /// The mouse moved with the left button down.
+    Drag { x: u64, y: u64 },
+    Release { x: u64, y: u64 },
+    Wheel { up: bool, x: u64 },
+    /// Nothing was waiting: whatever follows was typed with this screen in view.
+    Quiet,
+    Closed,
+}
+
+priv const PASTE_END: str = "\x1b[201~"
+/// Paste bytes kept; the rest is read and discarded.
+priv const MAX_PASTE: u64 = 8000
+
+@derive(Copy)
+priv enum State { Plain, Start, Sequence, FunctionKey, Paste }
+
+pub struct Decoder {
+    state: State,
+    sequence: std.bytes.Bytes,
+    /// A typed character until all its bytes arrive; reads can split it.
+    partial: std.bytes.Bytes,
+    paste: std.bytes.Bytes,
+    paste_end: u64,
+    last_cr: bool,
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        state: .Plain, sequence: std.bytes.Bytes.new(), partial: std.bytes.Bytes.new(), paste: std.bytes.Bytes.new(),
+        paste_end: 0, last_cr: false,
+    }
+}
+
+/// Esc was the last byte: a key of its own, or the start of a sequence.
+pub fn Decoder.waiting(decoder: Decoder) -> bool { decoder.state is .Start }
+
+/// Whether no key or paste is half read.
+pub fn Decoder.idle(decoder: Decoder) -> bool { decoder.state is .Plain && decoder.partial.is_empty() }
+
+/// Nothing followed Esc in time, so it was the key.
+pub fn Decoder.finish_escape(mut decoder: Decoder) -> Option<Key> {
+    if !decoder.waiting() { return .None }
+    decoder.state = .Plain
+    .Some(Key { code: .Esc })
+}
+
+priv fn plain(byte: u8) -> Option<Key> {
+    match byte {
+        '\r' => .Some(Key { code: .Enter }),
+        // Some terminals send LF for Shift+Return. Ctrl+J shares that byte.
+        '\n' => .Some(Key { code: .Enter, shift: true }),
+        '\t' => .Some(Key { code: .Tab }),
+        127 => .Some(Key { code: .Backspace }),
+        _ => {
+            if byte >= 1 && byte <= 26 { return .Some(Key { code: .Char(byte.to_u32() + 96), ctrl: true }) }
+            if byte >= 32 && byte < 127 { return .Some(Key { code: .Char(byte.to_u32()) }) }
+            .None
+        },
+    }
+}
+
+priv fn letter(byte: u8) -> Option<Code> {
+    match byte {
+        'A' => .Some(.Up),
+        'B' => .Some(.Down),
+        'C' => .Some(.Right),
+        'D' => .Some(.Left),
+        'H' => .Some(.Home),
+        'F' => .Some(.End),
+        _ => .None,
+    }
+}
+
+/// The key of `CSI number u`.
+priv fn numbered(number: u64) -> Option<Code> {
+    match number {
+        9 => .Some(.Tab),
+        13 => .Some(.Enter),
+        27 => .Some(.Esc),
+        127 => .Some(.Backspace),
+        _ => if number >= 32 && number <= 0x10ffff { .Some(.Char(number.to_u32())) } else { .None },
+    }
+}
+
+/// The key of `CSI number ~`.
+priv fn editing(number: u64) -> Option<Code> {
+    match number {
+        1 | 7 => .Some(.Home),
+        3 => .Some(.Delete),
+        4 | 8 => .Some(.End),
+        5 => .Some(.PageUp),
+        6 => .Some(.PageDown),
+        _ => .None,
+    }
+}
+
+priv fn sequence_key(text: str, last: u8) -> Option<Key> {
+    let fields = text.split(";")
+    let number = std.num.parse_u64(fields[0].split(":")[0]) ?? 0
+    let extra = if fields.len() > 1 { fields[1].split(":").clone() } else { [] }
+    // The third part of a kitty report is the event; 3 is a release.
+    if extra.len() > 1 && extra[1] == "3" { return .None }
+    let sent = if extra.is_empty() { 1u64 } else { std.num.parse_u64(extra[0]) ?? 1 }
+    let bits = sent - std.num.min<u64>(sent, 1)
+    let found: Option<Code> = match last {
+        'u' => numbered(number),
+        '~' => if number == 27 && fields.len() == 3 && fields[2] == "13" {
+            // xterm modifyOtherKeys reports Return as CSI 27 ; modifiers ; 13 ~.
+            .Some(.Enter)
+        } else {
+            editing(number)
+        },
+        _ => letter(last),
+    }
+    let .Some(code) = found else { return .None }
+    .Some(Key {
+        code, shift: bits & 1 != 0, alt: bits & 2 != 0, ctrl: bits & 4 != 0, command: bits & 8 != 0,
+    })
+}
+
+/// Terminals send pasted line breaks as CR, so CR and CRLF become one newline.
+priv fn keep(mut decoder: Decoder, byte: u8) {
+    let after_cr = decoder.last_cr
+    decoder.last_cr = byte == '\r'
+    if (byte == '\n' && after_cr) || decoder.paste.len() >= MAX_PASTE { return }
+    let kept: u8 = if byte == '\r' { '\n' } else { byte }
+    if kept == '\n' || (kept >= 32 && kept != 127) { decoder.paste.push_byte(kept) }
+}
+
+priv fn paste_byte(mut decoder: Decoder, byte: u8) -> Option<Input> {
+    if byte != PASTE_END.byte(decoder.paste_end) {
+        // Not the marker after all: what matched so far was content.
+        for i in 0..decoder.paste_end { keep(mut decoder, PASTE_END.byte(i)) }
+        decoder.paste_end = 0
+        if byte != 27 {
+            keep(mut decoder, byte)
+            return .None
+        }
+    }
+    decoder.paste_end += 1
+    if decoder.paste_end < PASTE_END.len() { return .None }
+    decoder.finish_paste()
+}
+
+pub fn Decoder.pasting(decoder: Decoder) -> bool { decoder.state is .Paste }
+
+/// End a paste, also one whose end marker never came.
+pub fn Decoder.finish_paste(mut decoder: Decoder) -> Option<Input> {
+    if !decoder.pasting() { return .None }
+    let text = ""
+    for c in std.text.from_utf8_lossy(decoder.paste).chars() {
+        if c < 127 || c > 0x9f { std.text.push_char(mut text, c) }
+    }
+    decoder.paste.clear()
+    decoder.paste_end = 0
+    decoder.last_cr = false
+    decoder.state = .Plain
+    .Some(.Paste { text: move text })
+}
+
+priv fn mouse(text: str, last: u8) -> Option<Input> {
+    let fields = text.split(";")
+    if fields.len() != 3 || (last != 'M' && last != 'm') { return .None }
+    let button = std.num.parse_u64(fields[0][1..fields[0].len()]) ?? 255
+    let x = std.num.parse_u64(fields[1]) ?? 0
+    let y = std.num.parse_u64(fields[2]) ?? 0
+    if x == 0 || y == 0 { return .None }
+    if last == 'm' { return if button == 0 { .Some(.Release { x: x - 1, y: y - 1 }) } else { .None } }
+    match button {
+        0 => .Some(.Click { x: x - 1, y: y - 1 }),
+        32 => .Some(.Drag { x: x - 1, y: y - 1 }),
+        64 => .Some(.Wheel { up: true, x: x - 1 }),
+        65 => .Some(.Wheel { up: false, x: x - 1 }),
+        _ => .None,
+    }
+}
+
+/// Only the keys of `read`.
+pub fn Decoder.feed(mut decoder: Decoder, bytes: std.bytes.Bytes) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    for input in decoder.read(bytes) {
+        if input is .Key { key } { keys.push(key) }
+    }
+    keys
+}
+
+pub fn Decoder.read(mut decoder: Decoder, bytes: std.bytes.Bytes) -> Vec<Input> {
+    let out: Vec<Input> = []
+    for i in 0..bytes.len() {
+        let byte = bytes.byte(i)
+        match decoder.state {
+            .Paste => if paste_byte(mut decoder, byte) is .Some(pasted) { out.push(pasted.clone()) },
+            .Plain => if byte >= 128 {
+                decoder.partial.push_byte(byte)
+                let text = decoder.partial.to_str() ?? ""
+                if !text.is_empty() {
+                    for c in text.chars() { out.push(.Key { key: Key { code: .Char(c) } }) }
+                }
+                if !text.is_empty() || decoder.partial.len() >= 4 { decoder.partial.clear() }
+            } else {
+                decoder.partial.clear()
+                if byte == 27 {
+                    decoder.state = .Start
+                } else if plain(byte) is .Some(key) {
+                    out.push(.Key { key })
+                }
+            },
+            .Start => {
+                decoder.sequence.clear()
+                decoder.state = match byte {
+                    '[' => .Sequence,
+                    'O' => .FunctionKey,
+                    _ => .Plain,
+                }
+                if byte == 27 {
+                    // Esc twice in a burst is one Esc key.
+                    out.push(.Key { key: Key { code: .Esc } })
+                } else if decoder.state is .Plain && plain(byte) is .Some(key) {
+                    out.push(.Key { key: Key { code: key.code, shift: key.shift, alt: true, ctrl: key.ctrl } })
+                }
+            },
+            .Sequence => if byte >= 0x40 && byte <= 0x7e {
+                decoder.state = .Plain
+                let text = decoder.sequence.to_str() ?? ""
+                if text == "200" && byte == '~' {
+                    decoder.state = .Paste
+                } else if text.starts_with("<") {
+                    if mouse(text, byte) is .Some(event) { out.push(event.clone()) }
+                } else if sequence_key(text, byte) is .Some(key) {
+                    out.push(.Key { key })
+                }
+            } else if decoder.sequence.len() < 32 {
+                decoder.sequence.push_byte(byte)
+            },
+            .FunctionKey => {
+                decoder.state = .Plain
+                if letter(byte) is .Some(code) { out.push(.Key { key: Key { code } }) }
+            },
+        }
+    }
+    out
+}

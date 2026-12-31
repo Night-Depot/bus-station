@@ -1,0 +1,147 @@
+/// Sends the session log over loopback without ever waiting for the store.
+namespace bus_station.session_log
+
+priv const ATTEMPT_NS: u64 = 5_000_000_000
+priv const RETRY_NS: u64 = 2_000_000_000
+/// Gather the records of a moment instead of connecting for each of them.
+priv const GATHER_NS: u64 = 200_000_000
+priv const FLUSH_NS: u64 = 1_000_000_000
+/// How long the next version of the program waits for a request to end.
+priv const PATIENCE_NS: u64 = 1_000_000_000
+/// "HTTP/1.1 200", all that matters of the answer.
+priv const STATUS_BYTES: u64 = 12
+
+pub linear struct Sender {
+    priv port: u16,
+    priv socket: Option<std.os.Fd>,
+    priv ready: bool,
+    priv request: std.bytes.Bytes,
+    priv sent: u64,
+    priv reply: std.bytes.Bytes,
+    priv deadline: u64,
+    priv next: u64,
+    // The store did not take the last request.
+    pub down: bool,
+    priv told: bool,
+}
+
+priv enum Progress { Waiting, Taken, Failed }
+
+/// `down` is what the version before knew about the store, and said.
+pub fn Sender.new(port: u16, down: bool = false) -> Sender {
+    Sender {
+        port, socket: .None, ready: false, request: std.bytes.Bytes.new(), sent: 0, reply: std.bytes.Bytes.new(),
+        deadline: 0, next: 0, down, told: down,
+    }
+}
+
+/// True once for every time that the store becomes unreachable.
+pub fn Sender.take_notice(mut sender: Sender) -> bool {
+    let news = sender.down && !sender.told
+    sender.told = sender.down
+    news
+}
+
+/// How many sockets it has open.
+pub fn Sender.sockets(sender: Sender) -> u64 { if sender.socket.is_some() { 1 } else { 0 } }
+
+/// Whether nothing is on its way, or the store takes too long to answer.
+pub fn Sender.can_pause(sender: Sender) -> bool needs { std.sys.Clock } {
+    sender.socket.is_none() || std.sys.Clock.now() + ATTEMPT_NS >= sender.deadline + PATIENCE_NS
+}
+
+/// Give up the request. Its records stay in the log and are sent again.
+pub fn Sender.pause(mut sender: Sender) needs { std.sys.Net } { close(std.mem.take(mut sender.socket)) }
+
+priv fn close(move socket: Option<std.os.Fd>) needs { std.sys.Net } {
+    let open = std.Option.get(move socket) catch { NotFound {} => return }
+    std.sys.Net.close_quiet(move open)
+}
+
+priv fn connect(mut sender: Sender, body: str, now: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), sender.port)
+    let fd = match move std.sys.Net.connect_start(addr)? {
+        .Connected { fd } => fd,
+        .InProgress { fd } => fd,
+    }
+    close(std.mem.replace(mut sender.socket, .Some(move fd)))
+    sender.ready = false
+    sender.request.clear()
+    sender.request.push_str("POST /insert/jsonline?_stream_fields=session,agent HTTP/1.1\r\nHost: 127.0.0.1:${sender.port}\r\nContent-Type: application/stream+json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    sender.request.push_str(body)
+    sender.sent = 0
+    sender.reply.clear()
+    sender.deadline = now + ATTEMPT_NS
+}
+
+/// Whether the socket only needs more time. 57 and 107 are ENOTCONN on macOS
+/// and Linux, while the connection is still being made.
+priv fn is_pending(kind: std.sys.IoKind) -> bool {
+    kind is .WouldBlock || (kind is .Other { code } && (code == 57 || code == 107))
+}
+
+priv fn exchange(mut sender: Sender, fd: std.os.Fd) -> Progress needs { std.sys.Net } {
+    try {
+        if !sender.ready {
+            std.sys.Net.connect_finish(fd)?
+            sender.ready = true
+        }
+        while sender.sent < sender.request.len() {
+            sender.sent += std.sys.Net.send_from(fd, sender.request, sender.sent)?
+        }
+        while sender.reply.len() < STATUS_BYTES {
+            if std.sys.Net.recv_upto(fd, mut sender.reply, 1024)? == 0 { return .Failed }
+        }
+        let answer = sender.reply.to_str_range(0, STATUS_BYTES) ?? ""
+        if answer.starts_with("HTTP/1.") && answer.byte(9) == '2' { .Taken } else { .Failed }
+    } catch {
+        std.sys.IoError { kind, .. } => if is_pending(kind) { .Waiting } else { .Failed },
+    }
+}
+
+/// Do what is possible now, with at most one request on its way.
+pub fn Sender.step(mut sender: Sender, mut log: Log) needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sender.socket.is_none() {
+        if log.is_empty() || now < sender.next { return }
+        connect(mut sender, log.next_batch(), now) catch {
+            std.sys.IoError { .. } => {
+                sender.fail_attempt(now)
+                return
+            },
+        }
+    }
+    let .Some(fd) = std.mem.take(mut sender.socket) else { return }
+    let progress = exchange(mut sender, fd)
+    if progress is .Waiting && now < sender.deadline {
+        close(std.mem.replace(mut sender.socket, .Some(move fd)))
+        return
+    }
+    std.sys.Net.close_quiet(move fd)
+    if !(progress is .Taken) {
+        sender.fail_attempt(now)
+        return
+    }
+    sender.down = false
+    log.delivered(std.sys.Clock.wall().ns)
+    sender.next = if log.bytes >= BATCH_BYTES { now } else { now + GATHER_NS }
+}
+
+priv fn Sender.fail_attempt(mut sender: Sender, now: u64) {
+    sender.down = true
+    sender.next = now + RETRY_NS
+}
+
+/// Give the store a last chance, for about a second at most.
+pub fn Sender.finish(move sender: Sender, mut log: Log) needs { std.sys.Net, std.sys.Clock } {
+    let end = std.sys.Clock.now() + FLUSH_NS
+    sender.next = 0
+    sender.down = false
+    while !log.is_empty() && !sender.down && std.sys.Clock.now() < end {
+        sender.step(mut log)
+        if !sender.down { sender.next = 0 }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let Sender { socket, .. } = sender
+    close(move socket)
+}

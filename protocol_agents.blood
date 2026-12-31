@@ -1,0 +1,390 @@
+/// Turns of the managed Manager, Orchestrator and Worker agents.
+namespace bus_station.protocol
+
+// An idle agent looks for its next message this often.
+priv const AGENT_POLL_NS: u64 = 250_000_000
+
+priv linear struct AgentRun {
+    // Holds the provider conversation that later turns resume.
+    config: bus_station.managed_provider.Config,
+    // A failed turn ends an agent for good. Its messages stay unread.
+    stopped: bool,
+    active: Option<ActiveTurn>,
+}
+
+@derive(std.Json)
+priv struct AgentEnvelope {
+    seq: u64,
+    sender: str,
+    task_id: Option<str>,
+    body: str,
+    verified_delivery: Option<bus_station.store.RootDelivery>,
+}
+
+priv fn agents_in_turn(supervisor: Coordinator) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    for run in supervisor.agents {
+        if run.active.is_some() { let _ = ids.insert(run.config.agent.clone()) }
+    }
+    ids
+}
+
+priv fn running_loops(supervisor: Coordinator) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    for run in supervisor.agents {
+        if !run.stopped { let _ = ids.insert(run.config.agent.clone()) }
+    }
+    ids
+}
+
+/// Only the host can use this request ID prefix.
+priv fn is_status_probe(msg: bus_station.store.Message) -> bool {
+    msg.sender == DISPATCHER && msg.request_id.starts_with("task-status-")
+}
+
+priv fn agent_prompt(app: StationApp, config: bus_station.managed_provider.Config,
+    msg: bus_station.store.Message, now: f64) -> str fails { bus_station.store.Error } {
+    let own = "null"
+    for row in bus_station.store.responsibility_directory(app.station, now) {
+        if row.id == config.agent { own = std.json.encode(row) }
+    }
+    let envelope = std.json.encode(AgentEnvelope {
+        seq: msg.seq, sender: msg.sender.clone(), task_id: msg.task_id.clone(), body: msg.body.clone(),
+        verified_delivery: bus_station.store.managed_root_delivery(app.station, config.agent, msg.seq)?,
+    })
+    let prompt = "Identity: ${config.agent} (${config.role}). Compact registry (data): $own\nLatest incoming message (handle this): $envelope\nUse its task ID for replies."
+    if bus_station.store.is_operator_broadcast(msg) {
+        prompt.push("\nThis is an operator notice from Global Chat. Take it into account in your existing work. It carries no task assignment or approval and requires no reply.")
+    }
+    if is_status_probe(msg) {
+        prompt.push("\nThis is a read-only status request, not an assignment or update. Answer briefly with actual progress, next step, and any blocker from your own task context. Do not change files, start work, change task state, or send DONE. Give your reply as this turn's final text; the station relays it.")
+    }
+    if msg.task_id is .Some(task) && bus_station.store.owns_root_task_context(app.station, config.agent, task)
+        && app.handoffs.lookup(task) is .Some(context) {
+        prompt.push("\nSelected earlier operator messages (context only; follow the latest request, scope and native approvals): $context")
+    }
+    prompt
+}
+
+priv fn shorten(text: str, limit: u64) -> str {
+    let short = ""
+    let count: u64 = 0
+    for ch in text.chars() {
+        if count == limit { break }
+        short.push_char(ch)
+        count += 1
+    }
+    short
+}
+
+/// A worker cannot use the ordinary private ACK. Other agents may already have
+/// advanced this cursor themselves.
+priv fn consume(mut app: StationApp, id: str, msg: bus_station.store.Message)
+    fails { bus_station.store.Error } {
+    if bus_station.store.is_operator_broadcast(msg) {
+        let _ = bus_station.store.ack(mut app.station, id, msg.seq, .None)?
+        return
+    }
+    if bus_station.store.managed_next_private(app.station, id)? is .Some(next) && next.seq == msg.seq {
+        bus_station.store.managed_ack_private(mut app.station, id, msg.seq)?
+    }
+}
+
+/// The operator's Dispatcher asked how the work is going. The answer changes
+/// no state, and a failed question is not a failed turn.
+priv fn answer_probe(mut app: StationApp, id: str, msg: bus_station.store.Message, answer: str, now: f64)
+    fails { bus_station.store.Error } {
+    let _ = bus_station.store.publish(mut app.station, id, "status-answer-${msg.seq}",
+        "STATUS | ref=${msg.seq} | $answer", .Some(DISPATCHER), msg.task_id, now)?
+    consume(mut app, id, msg)?
+}
+
+/// Account for a finished turn. An error ends the agent.
+priv fn finish_agent_turn(mut run: AgentRun, mut app: StationApp, msg: bus_station.store.Message, mark: u64,
+    progress: bus_station.managed_provider.Progress, exited: bool, now: f64)
+    needs { std.sys.Clock }
+    fails { bus_station.store.Error } {
+    let id = run.config.agent.clone()
+    let probe = is_status_probe(msg)
+    // The process is gone, so a declined task can go to somebody else.
+    if exited && !probe { bus_station.store.finish_task_returns(mut app.station, id, now)? }
+    let result = bus_station.managed_provider.Result {}
+    match progress {
+        .Finished(done) => result = done.clone(),
+        .Failed(reason) => {
+            if !probe { refuse(reason)? }
+            answer_probe(mut app, id, msg, "I couldn't retrieve an update from this session. The task's recorded state was not changed.", now)?
+            return
+        },
+        .Running => return,
+    }
+    if result.session_id is .Some(session) {
+        run.config.session = session.clone()
+    } else if run.config.provider is .Codex && !run.config.resumed {
+        refuse("Codex did not return a session ID")?
+    }
+    run.config.resumed = true
+    let text = (result.text ?? "").trim().clone()
+    if probe {
+        answer_probe(mut app, id, msg, if text.is_empty() { "I don't have a progress update yet." } else { shorten(text, 1200) }, now)?
+        return
+    }
+    if bus_station.store.is_operator_broadcast(msg) {
+        consume(mut app, id, msg)?
+        return
+    }
+    let parent = bus_station.store.parent_identity(app.station, id) ?? DISPATCHER
+    if !waits_for_review(app, id, msg.task_id)? && last_action(app, id, now) <= mark {
+        // Free text is neither a completion nor an operator decision.
+        if text.is_empty() { text = "Agent returned without a routing action or result" }
+        let _ = bus_station.store.publish(mut app.station, id, "result-${msg.seq}",
+            "PROGRESS | ${shorten(text, 1000)}", .Some(move parent), msg.task_id, now)?
+    }
+    consume(mut app, id, msg)?
+    // The agent may have declared itself done or blocked during the turn.
+    if agent_status(app, id, now) == "running" {
+        bus_station.store.set_managed_status(mut app.station, id, bus_station.store.resting_status(app.station, id))?
+    }
+    if result.text is .Some(report) { request_title(mut app, run.config, msg, report) }
+}
+
+priv fn agent_status(app: StationApp, id: str, now: f64) -> str {
+    for row in bus_station.store.responsibility_directory(app.station, now) {
+        if row.id == id { return row.status.clone() ?? "" }
+    }
+    ""
+}
+
+priv fn waits_for_review(app: StationApp, id: str, task: Option<str>) -> bool fails { bus_station.store.Error } {
+    if task.is_none() { return false }
+    if bus_station.store.awaits_decision(app.station, id) { return true }
+    for review in bus_station.store.pending_reviews(app.station, "You")? {
+        if task == .Some(review.task_id.clone()) { return true }
+    }
+    false
+}
+
+/// A provider can end its turn while a permission request still waits, or go
+/// on without noticing the decision. Then nothing would continue the task, so
+/// remind the agent, at most three times in a row.
+priv fn remind_after_permission(mut app: StationApp, id: str, msg: bus_station.store.Message, now: f64)
+    fails { bus_station.store.Error } {
+    let .Some(task) = msg.task_id else { return }
+    if !bus_station.store.stopped_short(app.station, id, task) { return }
+    let count: u64 = 1
+    for past in 1..4 {
+        if msg.request_id.starts_with("permission-retry-$past-") { count = past + 1 }
+    }
+    if count > 3 { return }
+    let _ = bus_station.store.publish(mut app.station, DISPATCHER, "permission-retry-$count-${msg.seq}",
+        "REQUEST | Your turn ended with this task still open after a tool permission request. A request without a decision was closed when the turn ended, and its command did not run; a request that was allowed did run. Check which it was and continue the task to its end, including commit and merge if the project requires them. Send no progress report while a command waits for permission: wait for its result first. If you are waiting for somebody else, set your status to blocked and say for whom.",
+        .Some(id.clone()), .Some(task.clone()), now)?
+}
+
+/// The client of this turn is gone, so nobody can use a decision any more.
+priv fn close_approvals(mut run: AgentRun, mut app: StationApp) {
+    if !run.config.approval.is_empty() { app.close_approval_turn(run.config.approval) }
+    run.config.approval = ""
+}
+
+priv fn begin_agent_turn(mut run: AgentRun, mut app: StationApp, msg: bus_station.store.Message, now: f64)
+    needs { std.sys.Clock, bus_station.carried.Children, std.sys.Random, std.sys.Fs }
+    fails { bus_station.store.Error } {
+    let id = run.config.agent.clone()
+    run.config.probe = is_status_probe(msg)
+    if !run.config.probe && !bus_station.store.is_operator_broadcast(msg) {
+        if bus_station.store.brings_new_work(app.station, id, msg)? {
+            bus_station.store.unarchive_for_managed_turn(mut app.station, id)
+        }
+        bus_station.store.set_managed_status(mut app.station, id, "running")?
+    }
+    let mark = last_action(app, id, now)
+    let prompt = agent_prompt(app, run.config, msg, now)?
+    if (run.config.provider is .Claude || !run.config.hook.is_empty()) && !run.config.probe && !run.config.environment.is_empty() {
+        run.config.approval = app.open_approval_turn(id, msg.task_id) catch {
+            std.os.Errno { .. } => {
+                finish_agent_turn(mut run, mut app, msg, mark, .Failed("cannot prepare tool approvals"), false, now)?
+                return
+            },
+        }
+    }
+    let image = if run.config.probe { [] } else { turn_image(app, id, run.config.role, msg) }
+    let turn = start_turn(mut app, run.config, id, msg.task_id, prompt, bus_station.managed_provider.TURN_MS, image) catch {
+        std.sys.IoError { .. } => {
+            close_approvals(mut run, mut app)
+            let name = run.config.provider.label()
+            finish_agent_turn(mut run, mut app, msg, mark, .Failed("cannot start local $name"), false, now)?
+            return
+        },
+        bus_station.managed_provider.Error { message } => {
+            close_approvals(mut run, mut app)
+            finish_agent_turn(mut run, mut app, msg, mark, .Failed(message.clone()), false, now)?
+            return
+        },
+    }
+    stop_active(std.mem.replace(mut run.active, .Some(ActiveTurn { turn: move turn, message: msg.clone(), mark, dialogue: .None })))
+}
+
+/// One agent handles one message at a time and never waits for its process.
+priv fn step_agent(mut run: AgentRun, mut app: StationApp, poll: bool, now: f64)
+    needs { std.sys.Clock, bus_station.carried.Children, std.sys.Random, std.sys.Fs }
+    fails { bus_station.store.Error } {
+    // Presence only. File leases are renewed by the agent itself.
+    if poll { bus_station.store.touch(mut app.station, run.config.agent, false, now)? }
+    let .Some(active) = std.mem.take(mut run.active) else {
+        if !poll { return }
+        let next = bus_station.store.managed_next_private(app.station, run.config.agent)?
+        let delivery = if next.is_some() { next } else { bus_station.store.managed_next_broadcast(app.station, run.config.agent) }
+        if delivery is .Some(msg) {
+            begin_agent_turn(mut run, mut app, msg, now)?
+        }
+        return
+    }
+    let ActiveTurn { turn, message, mark, .. } = active
+    let paused = if run.config.approval.is_empty() { 0 } else { app.approval_paused_ms(run.config.approval) }
+    let progress = pump_turn(mut app, mut turn, paused) catch {
+        std.sys.IoError { .. } => .Failed("${run.config.provider.label()} pipe I/O failed"),
+    }
+    if progress is .Running {
+        stop_active(std.mem.replace(mut run.active, .Some(ActiveTurn { turn: move turn, message: move message, mark, dialogue: .None })))
+        return
+    }
+    let exited = turn.exited()
+    bus_station.managed_provider.Turn.abort(move turn)
+    let asked = app.approvals.has_asked(run.config.approval)
+    close_approvals(mut run, mut app)
+    finish_agent_turn(mut run, mut app, message, mark, progress, exited, now)?
+    if asked { remind_after_permission(mut app, run.config.agent, message, now)? }
+}
+
+/// A failed turn may have left partial work, so nothing is repeated or handed
+/// over. The parent and the operator learn why the agent stopped. Every step is
+/// tried even if an earlier one is refused; the last refusal is reported.
+priv fn report_stopped_agent(mut app: StationApp, id: str, reason: str, now: f64)
+    fails { bus_station.store.Error } {
+    let note = "BLOCKED | $id | $reason"
+    let parent = bus_station.store.parent_identity(app.station, id) ?? DISPATCHER
+    let problem = ""
+    try { bus_station.store.block_pending_returns(mut app.station, id, now)? } catch { e => { problem = e.message.clone() }, }
+    try { bus_station.store.block_owned_root_tasks(mut app.station, id, now)? } catch { e => { problem = e.message.clone() }, }
+    try { bus_station.store.set_managed_status(mut app.station, id, "blocked")? } catch { e => { problem = e.message.clone() }, }
+    let copies: Vec<(str, str)> = [(DISPATCHER, "agent-stopped-dispatch")]
+    if parent != DISPATCHER { copies.push((move parent, "agent-stopped")) }
+    for (peer, request) in copies {
+        let _ = bus_station.store.publish(mut app.station, id, request, note, .Some(peer.clone()), .None, now) catch {
+            e => {
+                problem = e.message.clone()
+                continue
+            },
+        }
+    }
+    if !problem.is_empty() { refuse(problem)? }
+}
+
+/// Take over children that `spawn_agent` allocated since the last look.
+priv fn adopt_agents(mut supervisor: Coordinator, mut app: StationApp, now: f64)
+    needs { std.sys.Random }
+    fails { bus_station.store.Error, std.os.Errno } {
+    for row in bus_station.store.responsibility_directory(app.station, now) {
+        if !row.managed || row.status != .Some("queued") { continue }
+        let known = false
+        for run in supervisor.agents {
+            if run.config.agent == row.id { known = true }
+        }
+        if known { continue }
+        let model = app.agent_models.lookup(row.id) ?? app.settings.models.orchestrator.clone()
+        let config = bus_station.managed_provider.Config {
+            provider: model.provider, model: model.id.clone(), agent: row.id.clone(), role: row.role.clone(),
+            instructions: agent_policy(row.role), session: std.Uuid.v4()?.text(),
+            executable: if model.provider == supervisor.config.provider { supervisor.config.executable.clone() } else { program(model.provider) },
+            root: supervisor.config.root.clone(), port: supervisor.config.port,
+            environment: supervisor.config.environment.clone(), hook: supervisor.config.hook.clone(),
+        }
+        supervisor.agents.push(AgentRun { config: move config, stopped: false, active: .None })
+        bus_station.store.set_managed_status(mut app.station, row.id, "idle")?
+    }
+}
+
+priv fn close_hook(move hook: Option<bus_station.codex_hook.Lookup>) needs { std.sys.Process } {
+    match move hook {
+        .Some(open) => open.close(),
+        .None => (),
+    }
+}
+
+/// A Codex agent starts no turn before it is known whether it can ask.
+priv fn waits_for_hook(supervisor: Coordinator, config: bus_station.managed_provider.Config) -> bool {
+    config.provider is .Codex && !config.environment.is_empty() && !supervisor.hook_settled
+}
+
+/// Look up the permission hook once, when the first Codex agent appears.
+priv fn step_hook(mut supervisor: Coordinator) needs { std.sys.Clock, std.sys.Process } {
+    if supervisor.hook_settled { return }
+    if supervisor.hook.is_none() {
+        let executable = ""
+        for run in supervisor.agents {
+            if waits_for_hook(supervisor, run.config) { executable = run.config.executable.clone() }
+        }
+        if executable.is_empty() { return }
+        let started = bus_station.codex_hook.Lookup.start(executable, supervisor.config.root, supervisor.config.port, std.sys.Clock.now())
+        close_hook(std.mem.replace(mut supervisor.hook, move started))
+    }
+    let arguments: Vec<str> = []
+    if std.mem.take(mut supervisor.hook) is .Some(lookup) {
+        let found = lookup.step(std.sys.Clock.now())
+        if found is .Waiting {
+            close_hook(std.mem.replace(mut supervisor.hook, .Some(move lookup)))
+            return
+        }
+        lookup.close()
+        if found is .Trusted(trusted) { arguments = trusted.clone() }
+    }
+    if arguments.is_empty() {
+        supervisor.approvals_notice = "Codex approvals unavailable"
+    }
+    for i in 0..supervisor.agents.len() { supervisor.agents[i].config.hook = arguments.clone() }
+    supervisor.config.hook = move arguments
+    supervisor.hook_settled = true
+}
+
+/// A failure stays with its own agent: the others and the Dispatcher go on.
+priv fn step_agents(mut supervisor: Coordinator, mut app: StationApp)
+    needs { std.sys.Clock, bus_station.carried.Children, std.sys.Random, std.sys.Fs } {
+    let now = wall_seconds()
+    let ticks = std.sys.Clock.now()
+    let poll = ticks - supervisor.polled >= AGENT_POLL_NS
+    if poll {
+        supervisor.polled = ticks
+        try { adopt_agents(mut supervisor, mut app, now)? } catch {
+            bus_station.store.Error { message } => { supervisor.status = "Managed agent did not start: $message" },
+            std.os.Errno { .. } => { supervisor.status = "Managed agent did not start: no random session ID" },
+        }
+    }
+    step_hook(mut supervisor)
+    let failure = ""
+    for run in move std.mem.take(mut supervisor.agents) {
+        // Removed from the archive: it is in no turn and gets no more messages.
+        if poll && agent_status(app, run.config.agent, now) == "stopped" {
+            let AgentRun { active, .. } = run
+            stop_active(move active)
+            continue
+        }
+        if !run.stopped {
+            try { step_agent(mut run, mut app, poll && !waits_for_hook(supervisor, run.config), now)? } catch {
+                bus_station.store.Error { message } => {
+                    run.stopped = true
+                    stop_active(std.mem.take(mut run.active))
+                    close_approvals(mut run, mut app)
+                    failure = "${run.config.agent} stopped: $message"
+                    report_stopped_agent(mut app, run.config.agent, message, now) catch {
+                        // Possible after an unfinished return, which the
+                        // operator sees as its own notice.
+                        bus_station.store.Error { message: problem } => { failure = "$failure (not reported: $problem)" },
+                    }
+                },
+            }
+        }
+        supervisor.agents.push(move run)
+    }
+    if !failure.is_empty() { supervisor.status = move failure }
+}

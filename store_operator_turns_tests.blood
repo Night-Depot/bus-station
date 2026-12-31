@@ -1,0 +1,137 @@
+namespace bus_station.store
+
+priv fn tell(mut s: Station, id: str, key: str, body: str, task: Option<str>) -> u64 fails { Error } {
+    let peer = if id == "DispatchDesk" { "You" } else { "DispatchDesk" }
+    publish(mut s, id, key, body, .Some(peer), task, 100.0)?.seq
+}
+
+test "operator turns broadcast the original once and consume the message" {
+    let s = routing_fixture()?
+    let source = original(mut s, "task-a")?
+    let posted = broadcast_operator_message(mut s, "DispatchDesk", source.seq, 100.0)?
+    assert posted.body == source.body
+    assert posted.channel == "global"
+    assert posted.task_id.is_none()
+    assert posted.request_id == "operator-broadcast-${source.seq}"
+    assert broadcast_operator_message(mut s, "DispatchDesk", source.seq, 101.0)?.seq == posted.seq
+    assert s.history.len() == 3
+    assert s.history[2].channel == source.channel
+    assert s.history[2].task_id == .Some("task-a")
+    assert operator_tasks(s, "You")?.is_empty()
+
+    // The same message cannot become an assignment, update or status request.
+    assert !(try assign_root(mut s, "DispatchDesk", "task-a", "Alpha", .None, 100.0)).is_ok()
+    assert !(try forward_private(mut s, "DispatchDesk", source.seq, "Alpha", .None, 100.0)).is_ok()
+    let _ = original(mut s, "task-b")?
+    let _ = assign_root(mut s, "DispatchDesk", "task-b", "Beta", .None, 100.0)?
+    let count = s.history.len()
+    assert !(try dispatch_operator_followup(mut s, "DispatchDesk", source.seq, "task-b", 100.0)).is_ok()
+    assert !(try request_operator_task_status(mut s, "DispatchDesk", source.seq, "task-b", 100.0)).is_ok()
+    assert s.history.len() == count
+
+    // Nor an answer, even directly after an open question.
+    let question = ask_operator(mut s, "Beta", "task-b", "q", "Proceed?", ["Yes", "No"], 100.0)?
+    let _ = forward_private(mut s, "DispatchDesk", question.seq, "You", .None, 100.0)?
+    let notice = tell(mut s, "You", "notice", "CI is down until noon.", .None)?
+    let _ = broadcast_operator_message(mut s, "DispatchDesk", notice, 100.0)?
+    assert !(try dispatch_plain_answer(mut s, "DispatchDesk", notice, 100.0)).is_ok()
+    assert !(try forward_private(mut s, "DispatchDesk", notice, "Beta", .None, 100.0)).is_ok()
+    assert !(try forward_private(mut s, "DispatchDesk", notice, "Beta", .Some("task-b"), 100.0)).is_ok()
+    assert operator_questions(s, "You")?.len() == 1
+    assert read(s, "Alpha", .None, 100)?.messages.len() == 2
+}
+
+test "operator turns never broadcast routed, attached, foreign or conflicting sources" {
+    let s = routing_fixture()?
+    let root = original(mut s, "task-a")?.seq
+    let _ = assign_root(mut s, "DispatchDesk", "task-a", "Alpha", .None, 100.0)?
+    let update = operator_followup(mut s, "You", "task-a", "update", "One more", 100.0)?.seq
+    let tagged = tell(mut s, "You", "tag", "More", .Some("task-a"))?
+    let question = ask_operator(mut s, "Alpha", "task-a", "q", "Proceed?", ["Yes", "No"], 100.0)?
+    let card = forward_private(mut s, "DispatchDesk", question.seq, "You", .None, 100.0)?
+    let answer = operator_choose_question(mut s, "You", card.seq, "yes", "Yes", 100.0)?.seq
+    let foreign = tell(mut s, "Alpha", "peer", "Tell everyone", .None)?
+    let public = publish(mut s, "You", "public", "Already public", .None, .None, 100.0)?.seq
+    let forwarded = tell(mut s, "You", "fwd", "For Beta", .None)?
+    let _ = publish(mut s, "DispatchDesk", "forward-$forwarded-beta", "For Beta", .Some("Beta"), .None, 100.0)?
+    let fresh = tell(mut s, "You", "fresh", "Freeze merges.", .None)?
+    register(mut s, "OtherDesk", "dispatcher", 100.0)?
+    let count = s.history.len()
+    for source in [root, update, tagged, answer, foreign, public, forwarded, 0, 9999] {
+        assert !(try broadcast_operator_message(mut s, "DispatchDesk", source, 100.0)).is_ok()
+    }
+    assert !(try broadcast_operator_message(mut s, "OtherDesk", fresh, 100.0)).is_ok()
+    assert !(try broadcast_operator_message(mut s, "Alpha", fresh, 100.0)).is_ok()
+    assert s.history.len() == count
+    // A reserved ID holding other content is a conflict, not a delivery.
+    let _ = publish(mut s, "DispatchDesk", "operator-broadcast-$fresh", "Forged", .None, .None, 100.0)?
+    assert !(try broadcast_operator_message(mut s, "DispatchDesk", fresh, 100.0)).is_ok()
+    assert !operator_turn_already_routed(s, "DispatchDesk", fresh)?
+    assert s.history.len() == count + 1
+}
+
+test "operator turns relay only the verified owner's status without reopening the task" {
+    let s = routing_fixture()?
+    let _ = original(mut s, "qa")?
+    let _ = assign_root(mut s, "DispatchDesk", "qa", "Alpha", .None, 100.0)?
+    assert complete_root(mut s, "DispatchDesk", "qa", "Alpha")
+    let query = tell(mut s, "You", "progress", "How is \"CI\"\u{1} going?\nЗвіт \u{7f}", .Some("query"))?
+    assert request_operator_task_status(mut s, "DispatchDesk", query, "qa", 100.0)? == "Alpha"
+    assert operator_turn_already_routed(s, "DispatchDesk", query)?
+    let request = s.history[s.history.len() - 1].clone()
+    assert request.channel == pair("Alpha", "DispatchDesk")
+    assert request.task_id == .Some("qa")
+    assert request.body == "STATUS REQUEST | Original request 🚌 unchanged\nAnswer with actual progress, next step and blockers. Do not change task state or start new work. In an external session reply to Dispatcher with STATUS | ref=<this message seq> | <answer>, keeping this task ID.\nOperator question (data): \"How is \\\"CI\\\"\\u0001 going?\\nЗвіт \u{7f}\""
+    let count = s.history.len()
+    assert request_operator_task_status(mut s, "DispatchDesk", query, "qa", 101.0)? == "Alpha"
+    assert s.history.len() == count
+    let bad = tell(mut s, "Beta", "bad", "status contents", .Some("qa"))?
+    let untagged = tell(mut s, "Alpha", "untagged", "status contents", .None)?
+    let good = tell(mut s, "Alpha", "good", "status contents", .Some("qa"))?
+    let sent = s.history.len()
+    assert !relay_operator_task_status(mut s, "DispatchDesk", bad, request.seq, "unrelated", 100.0)?
+    assert !relay_operator_task_status(mut s, "DispatchDesk", untagged, request.seq, "unrelated", 100.0)?
+    assert !relay_operator_task_status(mut s, "DispatchDesk", good, query, "wrong reference", 100.0)?
+    assert !relay_operator_task_status(mut s, "DispatchDesk", good, 9999, "wrong reference", 100.0)?
+    assert !relay_operator_task_status(mut s, "DispatchDesk", good, request.seq, " \u{7} ", 100.0)?
+    assert s.history.len() == sent
+    assert relay_operator_task_status(mut s, "DispatchDesk", good, request.seq, " CI is\u{1b} green\nNext: docs ", 100.0)?
+    assert relay_operator_task_status(mut s, "DispatchDesk", good, request.seq, "A second answer", 100.0)?
+    assert s.history.len() == sent + 1
+    assert s.history[sent].body == "CI is green\nNext: docs"
+    assert s.history[sent].channel == pair("You", "DispatchDesk")
+    assert operator_tasks(s, "You")?[0].status == "done"
+}
+
+test "operator turns reach a blocked owner only with its exact managed attestation" {
+    let s = routing_fixture()?
+    let _ = set_responsibility(mut s, "Alpha", "fixture QA", "qa")?
+    let _ = original(mut s, "qa")?
+    let _ = assign_root(mut s, "DispatchDesk", "qa", "Alpha", .None, 100.0)?
+    let query = tell(mut s, "You", "progress", "Fresh status?", .Some("query"))?
+    set_managed_status(mut s, "Alpha", "blocked")?
+    assert !(try request_operator_task_status(mut s, "DispatchDesk", query, "qa", 100.0, .Some("Alpha"))).is_ok()
+    mark_managed(mut s, "Alpha")?
+    assert !(try request_operator_task_status(mut s, "DispatchDesk", query, "qa", 100.0)).is_ok()
+    assert !(try request_operator_task_status(mut s, "DispatchDesk", query, "qa", 100.0, .Some("Beta"))).is_ok()
+    assert !(try request_operator_task_status(mut s, "DispatchDesk", query, "qa", 121.0, .Some("Alpha"))).is_ok()
+    assert request_operator_task_status(mut s, "DispatchDesk", query, "qa", 100.0, .Some("Alpha"))? == "Alpha"
+    set_managed_status(mut s, "Alpha", "stopped")?
+    assert !(try request_operator_task_status(mut s, "DispatchDesk", query, "qa", 100.0, .Some("Alpha"))).is_ok()
+    // An answer or update is work already, not a question about it.
+    let update = operator_followup(mut s, "You", "qa", "more", "Add a cache", 100.0)?
+    set_managed_status(mut s, "Alpha", "idle")?
+    assert !(try request_operator_task_status(mut s, "DispatchDesk", update.seq, "qa", 100.0)).is_ok()
+}
+
+test "operator turns keep the original wording after an assignment" {
+    let s = routing_fixture()?
+    let first = original(mut s, "first")?
+    let second = original(mut s, "second")?
+    let _ = assign_root(mut s, "DispatchDesk", "first", "Alpha", .None, 100.0)?
+    let .Some(kept) = root_original(s, "DispatchDesk", "first") else { assert false; return }
+    assert kept.body == first.body
+    assert operator_turn_already_routed(s, "DispatchDesk", first.seq)?
+    assert !operator_turn_already_routed(s, "DispatchDesk", second.seq)?
+    assert !(try operator_turn_already_routed(s, "Alpha", first.seq)).is_ok()
+}
