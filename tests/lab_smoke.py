@@ -20,6 +20,8 @@ def press(screen, mark):
         assert time.monotonic() < deadline, (mark, screen.text())
         screen.type("\t")
         time.sleep(0.3)
+    # A button does nothing for the first 0.7 seconds, and a busy machine draws late.
+    time.sleep(1)
     screen.type("\r")
 
 

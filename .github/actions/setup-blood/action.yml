@@ -1,0 +1,12 @@
+name: Set up Blood
+description: Install the pinned Blood compiler and the locked packages.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+    # A frozen command does not download packages.
+    - shell: bash
+      run: blood pkg fetch

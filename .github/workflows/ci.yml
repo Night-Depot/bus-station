@@ -15,50 +15,62 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
+env:
+  # Port 1 is closed: a test never writes to a real session log.
+  BUS_STATION_LOG_PORT: "1"
+
 jobs:
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            platform: macos-arm64
-          - os: ubuntu-24.04
-            platform: linux-x86_64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    env:
-      # Port 1 is closed: a test never writes to a real session log.
-      BUS_STATION_LOG_PORT: "1"
+  lint:
+    name: Check and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # A smoke counts the open files of the station with lsof. macOS has it.
-      - name: Install lsof
-        if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq lsof
-      - name: Install Blood
-        run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      # A frozen command does not download packages.
-      - name: Fetch packages
-        run: blood pkg fetch
-      - name: Test
-        run: blood --frozen test
+      - uses: ./.github/actions/setup-blood
       - name: Check
         run: blood --frozen check
       - name: Lint
         run: blood --frozen lint
+
+  unit:
+    name: Unit tests (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: macos-arm64, os: macos-15 }
+          - { platform: linux-x86_64, os: ubuntu-24.04 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - run: blood --frozen test
+
+  # The smokes run the program from this archive, and a release publishes the same one.
+  build:
+    name: Build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: macos-arm64, os: macos-15 }
+          - { platform: linux-x86_64, os: ubuntu-24.04 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
       - name: Build
         run: |
           mkdir -p build
           blood --frozen build --release -o build/bus-station
-      # One at a time: several of them build the program, and the machines are small.
-      - name: Smokes
-        run: python3 tests/run_smokes.py build/bus-station --jobs 1
-      # A release publishes these archives, so it ships the binary that was tested.
       - name: Package
         run: tools/package.sh build/bus-station dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -67,3 +79,33 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
           retention-days: 7
+
+  smoke:
+    name: Smoke ${{ matrix.group }} (${{ matrix.target.platform }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        # The groups of tests/run_smokes.py.
+        group: [install, station, dashboard, agents, watch]
+        target:
+          - { platform: macos-arm64, os: macos-15 }
+          - { platform: linux-x86_64, os: ubuntu-24.04 }
+    runs-on: ${{ matrix.target.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The watch smokes count the open files of a station with lsof. macOS has it.
+      - name: Install lsof
+        if: runner.os == 'Linux' && matrix.group == 'watch'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lsof
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bus-station-${{ matrix.target.platform }}
+          path: dist
+      - run: tar -xzf dist/*.tar.gz -C dist
+      # One at a time: some of them build the program, and the machines are small.
+      - run: python3 tests/run_smokes.py dist/bus-station/build/bus-station --group ${{ matrix.group }} --jobs 1

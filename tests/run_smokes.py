@@ -15,30 +15,41 @@ os.environ["BUS_STATION_LOG_PORT"] = "1"
 
 PROJECT = Path(__file__).resolve().parent.parent
 # What each smoke takes: the binary, the compiler, or a server command.
-SMOKES = {
-    "tests/source_map_smoke.py": "",
-    "tests/managed_watch_smoke.py": "binary compiler",
-    "tests/watch_station_smoke.py": "binary compiler",
-    "tests/watch_menu_smoke.py": "binary compiler",
-    "tests/watch_handover_smoke.py": "binary compiler",
-    "tests/managed_approval_smoke.py": "binary compiler",
-    "tests/codex_approval_smoke.py": "binary compiler",
-    "tests/session_log_smoke.py": "binary compiler",
-    "tests/managed_spawn_smoke.py": "compiler",
-    "tests/managed_review_smoke.py": "binary compiler",
-    "tests/dashboard_smoke.py": "compiler",
-    "tests/launch_menu_smoke.py": "compiler",
-    "tools/managed_provider_smoke.py": "compiler",
-    "tools/approval_smoke.py": "compiler",
-    "tests/ordinary_station_smoke.py": "binary",
-    "tests/lab_smoke.py": "binary",
-    "tests/install_smoke.py": "binary",
-    "tests/get_smoke.py": "binary",
-    "tests/autostart_smoke.py": "binary",
-    "tests/manual_cli_smoke.py": "binary",
-    "tools/transport_smoke.py": "binary serve --port 0 --no-dashboard",
-    "tools/stdio_smoke.py": "binary stdio --agent SmokeAgent",
-    "tools/guarded_smoke.py": "binary serve --port 0 --no-dashboard --integration-root",
+# The CI runs each group on a machine of its own; a new group also belongs in .github/workflows/ci.yml.
+GROUPS = {
+    "install": {
+        "tests/source_map_smoke.py": "",
+        "tests/install_smoke.py": "binary",
+        "tests/get_smoke.py": "binary",
+    },
+    "station": {
+        "tests/ordinary_station_smoke.py": "binary",
+        "tests/autostart_smoke.py": "binary",
+        "tests/manual_cli_smoke.py": "binary",
+        "tools/transport_smoke.py": "binary serve --port 0 --no-dashboard",
+        "tools/stdio_smoke.py": "binary stdio --agent SmokeAgent",
+        "tools/guarded_smoke.py": "binary serve --port 0 --no-dashboard --integration-root",
+    },
+    "dashboard": {
+        "tests/dashboard_smoke.py": "compiler",
+        "tests/launch_menu_smoke.py": "compiler",
+        "tests/lab_smoke.py": "binary",
+    },
+    "agents": {
+        "tests/managed_approval_smoke.py": "binary compiler",
+        "tests/codex_approval_smoke.py": "binary compiler",
+        "tests/managed_spawn_smoke.py": "compiler",
+        "tests/managed_review_smoke.py": "binary compiler",
+        "tools/managed_provider_smoke.py": "compiler",
+        "tools/approval_smoke.py": "compiler",
+    },
+    "watch": {
+        "tests/managed_watch_smoke.py": "binary compiler",
+        "tests/watch_station_smoke.py": "binary compiler",
+        "tests/watch_menu_smoke.py": "binary compiler",
+        "tests/watch_handover_smoke.py": "binary compiler",
+        "tests/session_log_smoke.py": "binary compiler",
+    },
 }
 
 
@@ -47,6 +58,7 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--blood", type=Path, default=Path(shutil.which("blood") or Path.home() / ".blood/bin/blood"))
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--group", choices=GROUPS, help="run only this group")
     parser.add_argument("--only", default="", help="run only smokes whose name contains this")
     args = parser.parse_args()
 
@@ -66,7 +78,8 @@ def main():
         print(f"{'FAILED' if failed else 'passed'} {name} in {time.monotonic() - started:.0f}s", flush=True)
         return output if failed else ""
 
-    chosen = [entry for entry in SMOKES.items() if args.only in entry[0]]
+    groups = [GROUPS[args.group]] if args.group else GROUPS.values()
+    chosen = [entry for group in groups for entry in group.items() if args.only in entry[0]]
     with ThreadPoolExecutor(args.jobs) as pool:
         failures = [(entry[0], output) for entry, output in zip(chosen, pool.map(run, chosen)) if output]
     for name, output in failures:
