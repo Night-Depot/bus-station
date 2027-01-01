@@ -309,10 +309,11 @@ def verify_swap(binary, fixture):
         board.write_text(original)
         main.write_text(entry.replace("return check_station_state()? }", 'std.sys.Stdio.write_out("no thanks\\n")?\n            return 1 }'))
         store.expect("reload", "Station 4 was not started: no thanks", stage="refused", version="4")
-        main.write_text(entry)
         # The store took a request and never answers it.
         store.hanging = 1
         watch.wait_until(lambda: store.hanging > 1, "the hanging store got no request")
+        # Both files at once, or a slow build in between makes two versions of them.
+        main.write_text(entry)
         title("Board 5")
         screen.expect("Station 5 active", "Board 5")
         assert not store.find("reload", stage="active", version="5")

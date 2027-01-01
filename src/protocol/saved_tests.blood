@@ -45,7 +45,15 @@ test "an open lookup of the Codex hook delays a new version" {
         let app = StationApp.new("guide", "station", "session")
         let supervisor = offline_coordinator(mut app)?
         defer { Coordinator.close(move supervisor) }
-        close_hook(std.mem.replace(mut supervisor.hook, bus_station.codex_hook.Lookup.start("/bin/cat", "/", 1, 0)))
+        let folder = std.test.TempDir.with_prefix("open-lookup")?
+        defer std.test.TempDir.close_quiet(move folder)
+        // Not `cat` itself: it refuses the arguments and may end before it is asked anything.
+        let codex = folder.join("codex")?
+        std.sys.write_text(codex, "#!/bin/sh\nexec cat\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["700", codex.clone()]
+        let _ = std.sys.Process.run(chmod)?
+        close_hook(std.mem.replace(mut supervisor.hook, bus_station.codex_hook.Lookup.start(codex, "/", 1, 0)))
         assert !supervisor.is_settled()
     }
 }
