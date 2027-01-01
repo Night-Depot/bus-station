@@ -123,6 +123,9 @@ def verify(binary, fixture, launch):
         return {entry["command"].split()[0]: entry["answer"]["behavior"] for entry in entries("answer")}
 
     with watch.operator_station(binary, fixture, launch=launch) as (host, screen, port):
+        if launch:
+            # The first version built from the source takes over and forgets the focused button.
+            screen.expect("Station 1 active")
         observer = Session(port, "Shuttle")
         screen.type("BUILD it\r")
         screen.expect("Approval needed", "· Bash")
