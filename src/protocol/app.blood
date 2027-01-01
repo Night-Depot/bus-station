@@ -36,6 +36,8 @@ priv const SESSION_IDLE_MS: u64 = 300_000
 pub struct StationApp {
     priv station: bus_station.store.Station,
     priv sessions: Map<str, Session>,
+    // Tokens of the sessions that end with their only request.
+    priv sessionless: Vec<str> = [],
     priv pending: Vec<Wait>,
     priv closing: Vec<http.ConnId>,
     priv station_id: str,
@@ -313,6 +315,48 @@ priv fn process_mcp(mut app: StationApp, mut session: Session, token: str, conne
     if text.is_empty() { response(202) } else { json_response(text) }
 }
 
+/// Clients of MCP 2026-07-28 send no `initialize` and no session ID, so each request stands alone.
+/// Its session stays only while the client waits for the answer. Tokens of these sessions are
+/// never given out.
+priv fn sessionless(mut app: StationApp, connection: http.ConnId, req: bus_station.transport.Request, role: str, agent: str,
+    now: bus_station.transport.Time) -> bus_station.transport.Action {
+    if app.sessions.len() >= MAX_SESSIONS { drop_idle_sessions(mut app, now.monotonic_ms) }
+    if app.sessions.len() >= MAX_SESSIONS { return response(503, "too many local sessions") }
+    bus_station.store.register(mut app.station, agent, role, now.wall_seconds) catch {
+        e => return response(409, e.message),
+    }
+    if app.sequence == std.u64.MAX { return response(503, "local session IDs exhausted") }
+    let mcp = build_session(app, agent) catch { e => return response(500, e.message) }
+    app.sequence += 1
+    let token = "${app.session_prefix}-${app.sequence}"
+    let session = Session { role: role.clone(), agent: agent.clone(), used: now.monotonic_ms, hello: "", mcp: move mcp }
+    let action = process_mcp(mut app, mut session, token, connection, req, now)
+    if action is .Stream {
+        app.sessionless.push(token.clone())
+        app.sessions.insert(move token, move session)
+    }
+    action
+}
+
+/// Whether the client still waits for the answer to a call of this session.
+priv fn is_waiting(app: StationApp, token: str) -> bool {
+    for wait in app.pending { if wait.token == token { return true } }
+    for edit in app.edits { if edit.token == token { return true } }
+    for job in app.completions { if job.token == token { return true } }
+    false
+}
+
+priv fn drop_answered(mut app: StationApp) {
+    for token in std.mem.take(mut app.sessionless) {
+        if is_waiting(app, token) { app.sessionless.push(token.clone()) } else { let _ = app.sessions.remove(token) }
+    }
+}
+
+priv fn is_sessionless(req: bus_station.transport.Request) -> bool {
+    let .Some(version) = mcp.Version.parse(req.header("mcp-protocol-version") ?? "") else { return false }
+    version.era() is .Modern
+}
+
 priv fn mcp_route(mut app: StationApp, connection: http.ConnId, req: bus_station.transport.Request, role: str, agent: str,
     now: bus_station.transport.Time) -> bus_station.transport.Action {
     if !endpoint_role(role) || !bus_station.store.valid_identity(agent) { return response(400) }
@@ -325,6 +369,7 @@ priv fn mcp_route(mut app: StationApp, connection: http.ConnId, req: bus_station
     let token = req.header("mcp-session-id")
     let .Some(session_id) = token else {
         if req.method != "POST" { return response(404) }
+        if is_sessionless(req) { return sessionless(mut app, connection, req, role, agent, now) }
         return initialize(mut app, role, agent, req, now)
     }
     let .Some(session) = app.sessions.remove(session_id) else { return response(404) }
@@ -386,6 +431,7 @@ impl bus_station.transport.App for StationApp {
             }
         }
         app.pending = move remaining
+        drop_answered(mut app)
         finish_prompts(mut app, mut deliveries, now.monotonic_ms)
         deliveries
     }

@@ -79,3 +79,42 @@ test "agents ask the operator over MCP only for their assigned task" {
     assert bus_station.store.is_structured_operator_question(app.station, "DispatchDesk", 5)
     assert !bus_station.store.is_structured_operator_question(app.station, "DispatchDesk", 4)
 }
+
+/// What Claude Code sends since it uses MCP 2026-07-28: no `initialize` and no session ID.
+priv fn post_sessionless(mut app: StationApp, connection: u32, method: str, params: str) -> bus_station.transport.Action {
+    bus_station.transport.App.dispatch(mut app, peer(connection), bus_station.transport.Request {
+        method: "POST", target: "/mcp/orchestrator/Alpha",
+        headers: [
+            bus_station.transport.Header { name: "content-type", value: "application/json" },
+            bus_station.transport.Header { name: "accept", value: "application/json, text/event-stream" },
+            bus_station.transport.Header { name: "mcp-protocol-version", value: "2026-07-28" },
+        ],
+        body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":{$params\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
+    }, at(5))
+}
+
+test "a client without a session calls tools" {
+    let app = StationApp.new("guide", "station", "session")
+    let .Reply(found) = post_sessionless(mut app, 1, "server/discover", "") else { assert false; return }
+    assert found.status == 200
+    // Others can write to the agent as soon as it has connected.
+    assert bus_station.store.registered(app.station, "Alpha", "orchestrator")
+    let .Reply(called) = post_sessionless(mut app, 1, "tools/call", "\"name\":\"claim_task\",\"arguments\":{\"task_id\":\"none\",\"assignment_seq\":1},") else { assert false; return }
+    assert called.status == 200
+    assert called.body.contains("\"isError\":true")
+    assert app.sessions.is_empty()
+}
+
+test "waits without a session are answered apart and leave nothing behind" {
+    let app = StationApp.new("guide", "station", "session")
+    let wait = "\"name\":\"wait_messages\",\"arguments\":{\"timeout_ms\":1000},"
+    // Both clients count their requests from 1.
+    assert post_sessionless(mut app, 1, "tools/call", wait) is .Stream
+    assert post_sessionless(mut app, 2, "tools/call", wait) is .Stream
+    bus_station.transport.App.disconnected(mut app, peer(2), at(6))
+    let answers = bus_station.transport.App.tick(mut app, at(2000))
+    assert answers.len() == 1
+    assert answers[0].connection == peer(1)
+    assert answers[0].data.contains("\"id\":1")
+    assert app.sessions.is_empty()
+}
