@@ -114,7 +114,7 @@ priv fn outbound(mut session: mcp.Session) -> str {
 }
 
 priv fn build_session(app: StationApp, agent: str) -> mcp.Session fails { mcp.Error } {
-    let cfg = mcp.Session.Config.new("bus-station", "0.9.4")
+    let cfg = mcp.Session.Config.new("bus-station", bus_station.VERSION.clone())
     cfg.instructions = .Some(if bus_station.store.is_managed(app.station, agent) { bus_station.MANAGED_PROTOCOL.clone() } else { app.instructions.clone() })
     mcp.Session.new(move cfg, catalog()?)?
 }

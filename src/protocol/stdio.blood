@@ -87,7 +87,7 @@ pub fn serve_stdio(mut station: bus_station.store.Station, agent: str, role: str
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll }
     fails { std.sys.IoError, mcp.Error, bus_station.store.Error } {
     bus_station.store.register(mut station, agent, role, stdio_time().wall_seconds)?
-    let cfg = mcp.Session.Config.new("bus-station", "0.9.4")
+    let cfg = mcp.Session.Config.new("bus-station", bus_station.VERSION.clone())
     cfg.instructions = .Some(bus_station.AGENT_PROTOCOL.clone())
     let session = mcp.Session.new(move cfg, catalog()?)?
     let polled = std.sys.Poll.open()?

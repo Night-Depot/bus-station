@@ -33,6 +33,7 @@ SMOKES = {
     "tests/ordinary_station_smoke.py": "binary",
     "tests/lab_smoke.py": "binary",
     "tests/install_smoke.py": "binary",
+    "tests/get_smoke.py": "binary",
     "tests/autostart_smoke.py": "binary",
     "tests/manual_cli_smoke.py": "binary",
     "tools/transport_smoke.py": "binary serve --port 0 --no-dashboard",

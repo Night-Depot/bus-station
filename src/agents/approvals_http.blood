@@ -82,7 +82,7 @@ priv fn names_media(header: Option<str>, essence: str) -> bool {
 
 /// A session that serves a single request, as every POST here stands alone.
 priv fn prompt_session(first: str) -> mcp.Session fails { mcp.Error } {
-    let cfg = mcp.Session.Config.new(bus_station.approvals.SERVER.clone(), "0.9.4")
+    let cfg = mcp.Session.Config.new(bus_station.approvals.SERVER.clone(), bus_station.VERSION.clone())
     cfg.max_message_bytes = bus_station.approvals.MAX_PROMPT_BYTES
     let session = mcp.Session.new(move cfg, mcp.Catalog.new(mcp.Catalog.Spec { tools: [
         tool("permission_prompt", "Ask the operator about one tool call. Used by the Claude client only.",

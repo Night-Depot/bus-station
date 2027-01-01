@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -11,6 +12,8 @@ import tempfile
 os.environ["BUS_STATION_LOG_PORT"] = "1"
 
 PROJECT = Path(__file__).resolve().parent.parent
+# The binary takes its version from src/main.blood, so this fails when the two files differ.
+VERSION = re.search(r'^ +version: "(.+)"$', (PROJECT / "package.blood").read_text(), re.M)[1]
 
 
 def verify(binary):
@@ -33,7 +36,7 @@ def verify(binary):
         links = [".agents/skills/bus-station", ".claude/skills/bus-station", ".local/bin/bus-station"]
         for _ in range(2):
             done = install("--skip-build")
-            assert done.returncode == 0 and "bus-station 0.9.4" in done.stdout, done
+            assert done.returncode == 0 and f"bus-station {VERSION}" in done.stdout.splitlines(), done
             assert names() == links, names()
         assert (home / links[0] / "SKILL.md").read_text().startswith("---\nname: bus-station\n")
         assert install("--uninstall").returncode == 0 and names() == [], names()
