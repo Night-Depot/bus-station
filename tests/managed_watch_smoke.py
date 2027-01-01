@@ -91,7 +91,7 @@ def alive(pid):
         return False
 
 
-def wait_until(check, what, seconds=40):
+def wait_until(check, what, seconds=90):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         value = check()

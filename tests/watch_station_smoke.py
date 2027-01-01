@@ -82,7 +82,7 @@ def verify(project, binary, compiler):
             events.register(host.stdout, selectors.EVENT_READ)
 
             def expect(mark, start=0):
-                deadline = time.monotonic() + 35
+                deadline = time.monotonic() + 90
                 while mark not in output[start:]:
                     if time.monotonic() >= deadline:
                         raise AssertionError((mark, output.decode()))

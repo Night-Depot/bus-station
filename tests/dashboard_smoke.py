@@ -223,6 +223,8 @@ def verify(project, compiler):
             press(b"green\r", "answered 2 with green")
             press(b"\t", "")
             press(b"\t", "")
+            # The answer moved the buttons, which then do nothing for 0.7 seconds.
+            quiet(0.9)
             press(b"\r", "chose Red for 2")
 
             os.write(master, b"\x03")

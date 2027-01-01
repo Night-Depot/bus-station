@@ -55,8 +55,9 @@ jobs:
         run: |
           mkdir -p build
           blood --frozen build --release -o build/bus-station
+      # One at a time: several of them build the program, and the machines are small.
       - name: Smokes
-        run: python3 tests/run_smokes.py build/bus-station --jobs 3
+        run: python3 tests/run_smokes.py build/bus-station --jobs 1
       # A release publishes these archives, so it ships the binary that was tested.
       - name: Package
         run: tools/package.sh build/bus-station dist
