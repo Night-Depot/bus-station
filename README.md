@@ -67,7 +67,7 @@ bus-station --managed .     # its agents work in this directory
 
 You write to the Dispatcher in plain language. It passes messages on and does not plan or write code. What happens next depends on the message.
 
-**A large feature** gets a Manager, which writes a spec and waits for your approval:
+**A large feature** with several parts gets a Manager. It always writes a spec, waits for your approval and then shares the work out:
 
 ```mermaid
 sequenceDiagram
@@ -99,6 +99,10 @@ Questions and reviews travel through the Dispatcher's channel and appear as card
 > **You:** Fix the export button's disabled state when there are no results.<br>
 > **Dispatcher:** Assigned to Stationmaster.<br>
 > **Stationmaster**, an Orchestrator, makes the fix itself or gives it to a Worker, tests it and reports the result.
+
+**A change that needs a spec** does not need a Manager. If your project's rules or you require a spec, the Orchestrator writes it, waits for your approval and then makes the change itself. Otherwise it works without one.
+
+**Work that turns out to be too much** for one Orchestrator can still get a Manager: the Orchestrator asks whether it should become one, and you decide on a card. [All the cases](docs/roles/orchestrator.md#when-a-spec-is-needed).
 
 **A follow-up** goes to the agent that already owns the task. The Dispatcher asks that agent and does not guess:
 

@@ -588,3 +588,59 @@ test "every role gets the common policy and only its own contract" {
         for (_, heading) in contracts { assert text.contains(heading) == (heading == own) }
     }
 }
+
+test "an orchestrator that the operator makes a Manager goes on in its conversation with the new contract" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let app = StationApp.new("guide", "station", "session")
+        let supervisor = offline_coordinator(mut app)?
+        defer { Coordinator.close(move supervisor) }
+        let now = wall_seconds()
+        let child = root_child(mut app, "orchestrator", now)?
+        let id = child.identity.clone()
+        let msg = next_for(app, id)?
+        let _ = bus_station.store.claim_task(mut app.station, id, child.task_id, msg.seq)?
+        consume(mut app, id, msg)?
+        adopt_agents(mut supervisor, mut app, now)?
+        supervisor.agents[0].config.resumed = true
+        let before = supervisor.agents[0].config.clone()
+        let asked = bus_station.store.request_manager_role(mut app.station, id, child.task_id, "role", "it is large", now)?
+        assert route_delivery(mut app, asked, now)?
+        let card = app.operator_snapshot(now, 10)?.questions[0].clone()
+        // The turn that asked still runs, with a session under its old address.
+        let folder = std.test.TempDir.with_prefix("running-turn")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let busy = before.clone()
+        busy.executable = folder.join("claude")?
+        std.sys.write_text(busy.executable, "#!/bin/sh\nexec /bin/sleep 60\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["700", busy.executable.clone()]
+        let _ = std.sys.Process.run(chmod)?
+        let mcp = build_session(app, id)?
+        app.sessions.insert("old", Session { role: "orchestrator", agent: id.clone(), used: 5, hello: "", mcp: move mcp })
+        let turn = start_turn(mut app, busy, id, .None, "go")?
+        stop_active(std.mem.replace(mut supervisor.agents[0].active, .Some(ActiveTurn { turn: move turn, message: msg.clone(), mark: 0, dialogue: .None })))
+        let _ = app.operator_answer(card.seq, card.choices[0], true, now)?
+        step_agents(mut supervisor, mut app)
+        assert supervisor.agents[0].active.is_some() && supervisor.agents[0].config.role == "orchestrator" && app.sessions.contains("old")
+        bus_station.store.register(mut app.station, id, "orchestrator", now)?
+
+        // Its next turn is one of a Manager. Here its process cannot start.
+        stop_active(std.mem.take(mut supervisor.agents[0].active))
+        supervisor.polled = 0
+        let answer = next_for(app, id)?
+        step_agents(mut supervisor, mut app)
+        let config = supervisor.agents[0].config.clone()
+        assert config.role == "manager" && config.instructions == agent_policy("manager")
+        assert config.session == before.session && config.resumed && config.model == before.model && config.provider == before.provider
+        assert !app.sessions.contains("old")
+        assert (try bus_station.store.register(mut app.station, id, "orchestrator", now)).is_err()
+        bus_station.store.register(mut app.station, id, "manager", now)?
+        // A resumed Codex conversation keeps its first developer instructions,
+        // so the contract also comes with the delivery that changes the role.
+        let prompt = agent_prompt(app, config, answer, now)?
+        assert prompt.starts_with("Identity: $id (manager). ") && prompt.contains(MANAGER_ROLE) && prompt.contains(MANAGER_POLICY)
+        assert !agent_prompt(app, config, msg, now)?.contains(MANAGER_POLICY)
+        let args = std.text.join(bus_station.managed_provider.command(config, "go")?.args, " ")
+        assert args.contains("/mcp/manager/$id") && args.contains("--resume ${before.session}") && args.contains("MANAGER SPEC APPROVAL")
+    }
+}

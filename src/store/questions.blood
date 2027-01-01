@@ -275,7 +275,7 @@ pub fn is_attached_source(s: Station, seq: u64) -> bool {
 priv fn plan_answer(s: Station, link: ForwardedQuestion, question: OperatorQuestion, source: Message, now: f64,
     offset: u64 = 0) -> Message fails { Error } {
     plan_post(s, link.dispatcher, pair(link.dispatcher, question.asker), "operator-answer-${question.seq}",
-        "ANSWER | ref=${link.original_seq} | from=You\n${source.body}", .Some(question.task_id.clone()), now, offset)?
+        "ANSWER | ref=${link.original_seq} | from=You\n${source.body}${role_note(s, link.original_seq, source.body)}", .Some(question.task_id.clone()), now, offset)?
 }
 
 priv fn answer_question(mut s: Station, id: str, question_seq: u64, request_id: str, body: str,
@@ -305,6 +305,7 @@ priv fn answer_question(mut s: Station, id: str, question_seq: u64, request_id: 
         let reply = plan_answer(s, link, question, source, now, 1)?
         commit_post(mut s, source)
         commit_post(mut s, reply)
+        settle_role_request(mut s, link.original_seq, source.body, reply.seq)
         s.question_answers.insert(question_seq, source.seq)
         return source
     }

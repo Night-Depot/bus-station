@@ -145,6 +145,17 @@ priv fn require_manager_spec(s: Station, manager: str, task: str, expected: Opti
     ApprovedSpec { review_id: latest.review.id.clone(), revision: latest.review.revision.clone() }
 }
 
+/// A Manager finishes its task only with an approved spec, and so does an agent
+/// that becomes one with its next turn.
+priv fn check_spec_before_done(s: Station, id: str, task: str) fails { Error } {
+    if manager_soon(s, id) {
+        fail Error { message: "the operator made you the Manager of this task, so it needs an approved spec; end your turn, the next one starts in that role" }
+    }
+    if managed_manager(s, id) {
+        let _ = require_manager_spec(s, id, task, .None)?
+    }
+}
+
 pub fn check_manager_delegation(s: Station, manager: str, task: str, expected: Option<ApprovedSpec>)
     -> bool fails { Error } {
     if !managed_manager(s, manager) {

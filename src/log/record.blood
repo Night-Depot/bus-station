@@ -136,6 +136,8 @@ priv fn log_agents(mut app: StationApp, now: i64) {
         let events: Vec<(str, str)> = []
         if old is .Some(seen) {
             if seen.state != state { events.push(("agent_status", "is $status")) }
+            // Empty after a handover from a version that did not keep it.
+            if seen.role != row.role && !seen.role.is_empty() { events.push(("agent_role", "is now ${row.role}")) }
             if seen.archived != fact.archived { events.push(if fact.archived { ("agent_archived", "was archived") } else { ("agent_restored", "is back from the archive") }) }
             if seen.online && !row.online { events.push(if row.managed { ("agent_exit", "stopped") } else { ("agent_offline", "went silent") }) }
             if !seen.online && row.online { events.push(("agent_online", "is online again")) }
@@ -147,7 +149,7 @@ priv fn log_agents(mut app: StationApp, now: i64) {
             app.log.add(now, .{ event: event.clone(), agent: row.id.clone(), text: "${row.id} $text", task: row.task_id.clone() ?? "",
                 fields: [("role", row.role.clone()), ("status", status.clone()), ("parent", row.parent.clone() ?? ""), ("responsibility", row.responsibility.clone() ?? "")] })
         }
-        app.log.seen.agents.insert(row.id.clone(), .{ state: move state, online: row.online, archived: fact.archived })
+        app.log.seen.agents.insert(row.id.clone(), .{ state: move state, role: row.role.clone(), online: row.online, archived: fact.archived })
     }
 }
 

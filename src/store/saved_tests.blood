@@ -7,6 +7,8 @@ priv fn full_station() -> Station fails { Error } {
     let _ = assign_text(mut s, "links", "Alpha", "Fix https://github.com/acme/one/issues/7")?
     let _ = reserve_many(mut s, "Alpha", ["a.txt"], 60, 100.0)?
     let _ = request_review(mut s, "Alpha", "links", "Implementation", "r1", "preview", REVIEW_A, 100.0)?
+    let _ = claim_task(mut s, owner, "depot", route_of(s, "depot")?.assignment_seq)?
+    let _ = ask_role(mut s, owner, "depot", "role")?
     let _ = ask_operator(mut s, owner, "depot", "colour", "Which colour?", ["Red", "Blue"], 100.0)?
     assert set_initial_semantic_title(mut s, "DispatchDesk", "depot", "A short title")
     // What a longer conversation leaves behind.

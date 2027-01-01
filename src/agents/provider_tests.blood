@@ -47,7 +47,7 @@ test "coding agents resume one conversation and get only the reference permissio
     }
     let line = std.text.join(command(config, "go")?.args, " ")
     assert line.starts_with("-p --output-format stream-json --verbose --model opus --strict-mcp-config --mcp-config {\"mcpServers\":{\"bus_station\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:7788/mcp/orchestrator/Alpha\"}}} --permission-prompts none --session-id s1 --max-turns 60 --allowedTools mcp__bus_station__send_private,")
-    assert line.ends_with(",mcp__bus_station__ask_operator --append-system-prompt fixed policy go")
+    assert line.ends_with(",mcp__bus_station__ask_operator,mcp__bus_station__request_manager_role --append-system-prompt fixed policy go")
     assert !line.contains("dangerously") && !line.contains("permission-mode") && !line.contains("Bash") && !line.contains("Edit")
     config.resumed = true
     assert std.text.join(command(config, "go")?.args, " ").contains(" --permission-prompts none --resume s1 --max-turns 60 ")

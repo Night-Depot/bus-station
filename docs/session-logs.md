@@ -11,7 +11,7 @@ Only a station with `--watch`, which is for developing this project, records wha
 | `task`, `review` | Each new state of a task or a review, with the reviewed text |
 | `permission_request`, `permission_decision` | A permission card with its full request, then `allowed`, `denied`, `expired` or `closed` |
 | `file_reserved`, `file_renewed`, `file_released`, `file_expired` | File reservations (`path`, `generation`) |
-| `agent_start`, `agent_status`, `agent_offline`, `agent_online`, `agent_exit`, `agent_archived`, `agent_restored` | Agents |
+| `agent_start`, `agent_status`, `agent_offline`, `agent_online`, `agent_exit`, `agent_role`, `agent_archived`, `agent_restored` | Agents |
 | `station_start`, `station_stop`, `records_dropped` | The station itself |
 | `reload` | A new version under `--watch` (`stage`, `version`): `build_started`, `build_failed` with up to 16 KiB of the compiler's output, `slow`, `refused` with the reason, `active` |
 

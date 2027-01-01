@@ -98,6 +98,160 @@ pub fn can_spawn(s: Station, id: str, child_role: str) fails { Error } {
     }
 }
 
+priv const BECOME_MANAGER: str = "Make it a Manager"
+priv const STAY_ORCHESTRATOR: str = "Keep it an Orchestrator"
+
+@derive(Copy, Eq, std.Json)
+priv enum RoleState {
+    Asked
+    // The operator agreed. The next turn of the agent starts as a Manager.
+    Granted
+    Manager
+    Declined
+    // The operator answered in other words, which decide nothing.
+    Unclear
+}
+
+/// The question of an orchestrator that wants to be the Manager of its task.
+/// Only this record tells it from an ordinary question with the same words.
+@derive(std.Json)
+priv struct RoleRequest {
+    question_seq: u64
+    asker: str
+    task_id: str
+    state: RoleState
+    // The delivered answer, 0 while there is none.
+    answer_seq: u64
+}
+
+priv fn role_question(id: str, reason: str) -> str {
+    let stop = if reason.ends_with(".") || reason.ends_with("!") || reason.ends_with("?") { "" } else { "." }
+    "$id thinks this task is too much for one Orchestrator: $reason$stop Make it the Manager of this task?"
+}
+
+/// An orchestrator found out that its task is too much for one. It cannot change its own
+/// role: this asks the operator with an ordinary question card.
+pub fn request_manager_role(mut s: Station, id: str, task: str, request_id: str, reason: str, now: f64)
+    -> Message fails { Error } {
+    if reason.is_empty() || reason.trim() != reason || std.text.char_count(reason) > 180 || has_control(reason) {
+        fail Error { message: "reason must be one short line, 1–180 characters" }
+    }
+    let question = role_question(id, reason)
+    // A retry gets its question back, whatever came of it since.
+    if s.requests.lookup("$id:$request_id") is .Some(index) {
+        let old = s.history[index].clone()
+        if role_request(s, old.seq).is_none() || old.task_id != .Some(task.clone()) || old.body != "QUESTION | $question" {
+            fail Error { message: "request ID reused with different content" }
+        }
+        return old
+    }
+    if !registered(s, id, "orchestrator") || !is_managed(s, id) || !s.launches.contains(id) {
+        fail Error { message: "only an Orchestrator that the station started can ask for the Manager role" }
+    }
+    if !registered(s, parent_identity(s, id) ?? "", "dispatcher") {
+        fail Error { message: "only an Orchestrator of the Dispatcher can ask for the Manager role; tell your Manager or parent instead" }
+    }
+    let .Some(route) = s.routes.lookup(task) else {
+        fail Error { message: "claim this task first: only the current owner of an open operator task can ask for the Manager role" }
+    }
+    if !route_owned_by(route, id) || route.status != .Started {
+        fail Error { message: "claim this task first: only the current owner of an open operator task can ask for the Manager role" }
+    }
+    for row in s.role_requests {
+        if row.asker != id || row.task_id != task { continue }
+        if row.state == .Asked && !question_withdrawn(s, route.dispatcher, row.question_seq, .Some(task.clone()), id) {
+            fail Error { message: "your request for the Manager role already waits for the operator; end your turn" }
+        }
+        if row.state == .Granted {
+            fail Error { message: "the operator already made you the Manager of this task; end your turn, the next one starts in that role" }
+        }
+        if row.state == .Declined && recent_amendment(s, task) < row.answer_seq {
+            fail Error { message: "the operator declined this for the task; go on as its Orchestrator and ask again only after the operator updates the task" }
+        }
+    }
+    let msg = ask_operator(mut s, id, task, request_id, question, [BECOME_MANAGER, STAY_ORCHESTRATOR], now)?
+    s.role_requests.push(RoleRequest {
+        question_seq: msg.seq, asker: id.clone(), task_id: task.clone(), state: .Asked, answer_seq: 0,
+    })
+    msg
+}
+
+priv fn role_request(s: Station, question_seq: u64) -> Option<RoleRequest> {
+    for row in s.role_requests {
+        if row.question_seq == question_seq { return .Some(row.clone()) }
+    }
+    .None
+}
+
+priv fn can_be_manager(s: Station, row: RoleRequest) -> bool {
+    registered(s, row.asker, "orchestrator") && (try manager_assignment(s, row.asker, row.task_id)).is_ok()
+}
+
+/// What these exact words of the operator mean for a role request.
+priv fn role_decision(s: Station, row: RoleRequest, words: str) -> RoleState {
+    if words == BECOME_MANAGER && can_be_manager(s, row) {
+        .Granted
+    } else if words == STAY_ORCHESTRATOR {
+        .Declined
+    } else {
+        .Unclear
+    }
+}
+
+/// What the station adds to the operator's answer, or nothing for an ordinary question.
+priv fn role_note(s: Station, question_seq: u64, words: str) -> str {
+    let .Some(row) = role_request(s, question_seq) else { return "" }
+    match role_decision(s, row, words) {
+        .Granted => "\nSTATION | You are now the Manager of this task. Your claim stays valid. Before any implementation, write the spec and submit it with request_review kind=manager_spec, then end the turn and wait for the operator's approval.",
+        .Declined => "\nSTATION | You stay the Orchestrator of this task. Go on and do the task yourself in that role.",
+        _ => "\nSTATION | You stay the Orchestrator of this task: only the exact choice \"$BECOME_MANAGER\" changes your role. Follow the operator's answer. If it asks you to become the Manager, call request_manager_role again with a new request_id.",
+    }
+}
+
+/// Record the decision once the operator's answer is delivered.
+priv fn settle_role_request(mut s: Station, question_seq: u64, words: str, answer_seq: u64) {
+    for i in 0..s.role_requests.len() {
+        if s.role_requests[i].question_seq != question_seq { continue }
+        let state = role_decision(s, s.role_requests[i], words)
+        s.role_requests[i].state = state
+        s.role_requests[i].answer_seq = answer_seq
+    }
+}
+
+/// Whether the operator made this agent a Manager and its turn is still one of
+/// an orchestrator.
+priv fn manager_soon(s: Station, id: str) -> bool {
+    for row in s.role_requests {
+        if row.asker == id && row.state == .Granted && can_be_manager(s, row) { return true }
+    }
+    false
+}
+
+/// Host-only, while the agent is in no turn: change its role when the
+/// operator's decision is its next delivery or was read already. True if its
+/// next turn is the first one of a Manager.
+pub fn become_manager(mut s: Station, id: str, next_seq: Option<u64>) -> bool {
+    for i in 0..s.role_requests.len() {
+        let row = s.role_requests[i].clone()
+        if row.asker != id || row.state != .Granted || !can_be_manager(s, row) { continue }
+        if next_seq is .Some(seq) && seq < row.answer_seq { continue }
+        let .Some(person) = s.directory.lookup(id) else { return false }
+        person.role = "manager"
+        s.directory.insert(id.clone(), move person)
+        s.role_requests[i].state = .Manager
+        return true
+    }
+    false
+}
+
+/// Whether this message told the agent that it is a Manager now.
+pub fn made_manager_by(s: Station, id: str, seq: u64) -> bool {
+    for row in s.role_requests {
+        if row.asker == id && row.state == .Manager && row.answer_seq == seq { return true }
+    }
+    false
+}
+
 /// Host entry. Verify managed approval and launch eligibility before calling it.
 pub fn allocate_child(mut s: Station, parent: str, role: str, scope: str, task: str, now: f64)
     -> str fails { Error } {

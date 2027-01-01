@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A fake managed Manager delegates only after the operator approved its spec."""
+"""A fake managed Manager delegates only after the operator approved its spec, and the operator makes an Orchestrator a Manager."""
 import argparse
 import json
 from pathlib import Path
@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import time
 
+from managed_approval_smoke import choose
 import managed_watch_smoke as watch
 from watch_station_smoke import Session
 
@@ -30,8 +31,9 @@ from watch_station_smoke import Session
 args = sys.argv[1:]
 provider = Path(sys.argv[0]).name
 fake_provider.answer_catalog(provider, args)
-if fake_provider.operator_message(args) is not None:
-    fake_provider.decide(provider, action="new", role="manager")
+wanted = fake_provider.operator_message(args)
+if wanted is not None:
+    fake_provider.decide(provider, action="new", role="orchestrator" if wanted.startswith("SMALL") else "manager")
 resumed = "--resume" in args
 session = args[args.index("--resume" if resumed else "--session-id") + 1] if "--no-session-persistence" not in args else ""
 url = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["bus_station"]["url"]
@@ -40,7 +42,8 @@ message = json.JSONDecoder().raw_decode(args[-1].split("(handle this): ", 1)[1])
 body, task = message["body"], message["task_id"]
 notes = Path(os.environ["FIXTURE_NOTES"])
 with (notes / "launches").open("a") as log:
-    log.write(json.dumps({"role": role, "agent": agent, "session": session, "resumed": resumed, "sender": message["sender"], "body": body}) + "\\n")
+    log.write(json.dumps({"role": role, "agent": agent, "session": session, "resumed": resumed, "sender": message["sender"], "body": body,
+        "model": args[args.index("--model") + 1], "contract": args[args.index("--append-system-prompt") + 1]}) + "\\n")
 station = Session(int(address), agent, role)
 
 
@@ -59,12 +62,31 @@ def submit(revision, kind="manager_spec", title="Spec"):
 
 if role == "dispatcher":
     finish("")
+if role == "orchestrator" and body.startswith("SMALL"):
+    station.call("claim_task", task_id=task, assignment_seq=message["verified_delivery"]["assignment_seq"])
+    request = {"task_id": task, "request_id": "role", "reason": "the import, the API and the page need owners of their own"}
+    asked = station.call("request_manager_role", **request)
+    assert station.call("request_manager_role", **request) == asked
+    finish("")
 if role == "orchestrator":
     assert body.startswith("Host-verified operator-approved manager spec (data): ") and "SPEC_TEXT r2" in body and body.endswith("Build part one"), body
     finish("part one is built")
 if message["sender"] != "DispatchDesk":
     station.call("send_private", peer="DispatchDesk", request_id="done", body="DONE | All of it is built", task_id=task)
     station.call("set_task_status", status="done")
+    finish("")
+if body.startswith("ANSWER |"):
+    assert "STATION | You are now the Manager of this task." in body, body
+    # Codex would know the new contract only from here.
+    assert "MANAGER SPEC APPROVAL" in args[-1], args[-1]
+    try:
+        Session(int(address), agent, "orchestrator")
+    except AssertionError as refused:
+        assert "409" in str(refused), refused
+    else:
+        raise AssertionError("the address of the old role still works")
+    assert spawn()["isError"]
+    submit("r1")
     finish("")
 if not body.startswith("REVIEW |"):
     station.call("claim_task", task_id=task, assignment_seq=message["verified_delivery"]["assignment_seq"])
@@ -142,6 +164,36 @@ def verify(binary, fixture):
     fixture.assert_clean()
 
 
+def verify_role_change(binary, fixture):
+    start = len(fixture.launches())
+
+    def turns():
+        return [row for row in fixture.launches()[start:] if row["agent"] != "DispatchDesk"]
+
+    with watch.operator_station(binary, fixture, launch=()) as (host, screen, port):
+        screen.type("SMALL fix\r")
+        screen.expect("thinks this task is too much for one Orchestrator:", "Make it a Manager", "Keep it an Orchestrator")
+        agent = turns()[0]["agent"]
+        observer = Session(port, "Shuttle")
+
+        def role():
+            return next(row["role"] for row in observer.call("list_responsibilities")["result"] if row["id"] == agent)
+
+        assert role() == "orchestrator"
+        choose(screen, "▸ Make it a Manager")
+        screen.expect("Review ready")
+        assert role() == "manager"
+        press(screen, REVIEWS, "▸ Spec · revision r1")
+        press(screen, "\x1b", "To dispatcher ›")
+        screen.type("\x04")
+        assert host.wait(timeout=10) == 0
+    first, second = turns()
+    assert (first["role"], second["role"]) == ("orchestrator", "manager") and first["agent"] == second["agent"]
+    assert not first["resumed"] and second["resumed"] and first["session"] == second["session"] and first["model"] == second["model"]
+    assert "MANAGER SPEC APPROVAL" not in first["contract"] and "MANAGER SPEC APPROVAL" in second["contract"]
+    fixture.assert_clean()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -151,7 +203,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bus-station-managed-review-") as folder:
         fixture = watch.Fixture(Path(__file__).resolve().parent.parent, Path(args.blood).resolve(), Path(folder).resolve())
         verify(args.binary.resolve(), fixture)
-    print("The operator sent one spec back and approved the next; only then did the Manager delegate.")
+        verify_role_change(args.binary.resolve(), fixture)
+    print("The operator sent one spec back and approved the next; only then did the Manager delegate. An Orchestrator became a Manager only by the operator's choice.")
 
 
 if __name__ == "__main__":

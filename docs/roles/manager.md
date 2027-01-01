@@ -3,6 +3,9 @@
 **Owns:** the original goal, the approved spec, feature boundaries, dependencies,
 and final acceptance across features. **Does not own:** routine implementation.
 
+A manager is started by Dispatcher, or it is an orchestrator that the operator made
+the manager of its task. See [Orchestrator](orchestrator.md#the-task-turns-out-to-be-large).
+
 ## Produce the spec
 
 Start from the operator's text or a Jira issue. Use the issue key and supplied

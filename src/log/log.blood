@@ -38,6 +38,7 @@ pub struct SeenLease {
 @derive(std.Json)
 pub struct SeenAgent {
     pub state: str,
+    pub role: str = "",
     pub online: bool,
     pub archived: bool,
 }

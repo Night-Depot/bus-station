@@ -63,6 +63,11 @@ priv fn agent_prompt(app: StationApp, config: bus_station.managed_provider.Confi
         && app.handoffs.lookup(task) is .Some(context) {
         prompt.push("\nSelected earlier operator messages (context only; follow the latest request, scope and native approvals): $context")
     }
+    // Claude takes new instructions with every turn, but a resumed Codex
+    // conversation keeps its first ones. So the new contract comes here too.
+    if bus_station.store.made_manager_by(app.station, config.agent, msg.seq) {
+        prompt.push("\nThe operator changed your role. This contract replaces the one of your earlier role:\n$MANAGER_ROLE\n$MANAGER_POLICY")
+    }
     prompt
 }
 
@@ -225,6 +230,19 @@ priv fn begin_agent_turn(mut run: AgentRun, mut app: StationApp, msg: bus_statio
     stop_active(std.mem.replace(mut run.active, .Some(ActiveTurn { turn: move turn, message: msg.clone(), mark, dialogue: .None })))
 }
 
+/// The same conversation goes on with the contract and the address of a Manager.
+/// No turn runs, so nobody uses the sessions of the old address any more.
+priv fn take_manager_role(mut run: AgentRun, mut app: StationApp) {
+    run.config.role = "manager"
+    run.config.instructions = agent_policy(run.config.role)
+    for token in app.sessions.keys() {
+        if app.sessions.get_view(token) is .Some(session) && session.agent == run.config.agent && session.role != run.config.role {
+            remove_waits(mut app, token, .None)
+            let _ = app.sessions.remove(token)
+        }
+    }
+}
+
 /// One agent handles one message at a time and never waits for its process.
 priv fn step_agent(mut run: AgentRun, mut app: StationApp, poll: bool, now: f64)
     needs { std.sys.Clock, bus_station.carried.Children, std.sys.Random, std.sys.Fs }
@@ -234,6 +252,8 @@ priv fn step_agent(mut run: AgentRun, mut app: StationApp, poll: bool, now: f64)
     let .Some(active) = std.mem.take(mut run.active) else {
         if !poll { return }
         let next = bus_station.store.managed_next_private(app.station, run.config.agent)?
+        let seq: Option<u64> = if next is .Some(msg) { .Some(msg.seq) } else { .None }
+        if bus_station.store.become_manager(mut app.station, run.config.agent, seq) { take_manager_role(mut run, mut app) }
         let delivery = if next.is_some() { next } else { bus_station.store.managed_next_broadcast(app.station, run.config.agent) }
         if delivery is .Some(msg) {
             begin_agent_turn(mut run, mut app, msg, now)?

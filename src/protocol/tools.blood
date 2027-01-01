@@ -90,6 +90,13 @@ priv struct AskArgs {
 }
 
 @derive(std.Json)
+priv struct RoleArgs {
+    request_id: str,
+    task_id: str,
+    reason: str,
+}
+
+@derive(std.Json)
 priv struct ReviewArgs {
     task_id: str,
     kind: Option<str> = .None,
@@ -158,6 +165,9 @@ priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
         tool("ask_operator", "Ask the operator one concise product question for your assigned task with 2–5 distinct clickable answer choices. Use the same request_id on retry. A choice is a text decision only, never a tool/command permission.",
             "\"choices\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"question\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"}",
             "\"request_id\",\"task_id\",\"question\",\"choices\"")?,
+        tool("request_manager_role", "Ask the operator to make you the Manager of your operator task, when it turns out to be too much for one Orchestrator: several separate parts that need a common spec and owners of their own. Needing a spec is not by itself a reason. Only for an Orchestrator of the Dispatcher that has claimed the task. Give the reason in one short line, at most 180 characters. Then end the turn and wait: only the operator's choice changes your role. Use the same request_id on retry.",
+            "\"reason\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"}",
+            "\"request_id\",\"task_id\",\"reason\"")?,
         tool("request_review", "Ask the human operator to review an explicitly versioned artifact for your assigned task. Non-executing inline preview; not permission to run commands. Keep title stable across revisions. Managed Managers must use kind=manager_spec for the task specification; normal artifact reviews never unlock implementation.",
             "\"kind\":{\"description\":\"Use manager_spec for the mandatory managed-Manager specification.\",\"type\":[\"string\",\"null\"],\"enum\":[\"artifact\",\"manager_spec\",null]},\"preview\":{\"description\":\"Inline text/Markdown or a literal location label. No automatic file reads.\",\"type\":\"string\"},\"revision\":{\"description\":\"Exact immutable artifact version, such as a commit or draft revision.\",\"type\":\"string\"},\"task_id\":{\"type\":\"string\"},\"title\":{\"description\":\"Keep this title stable across revisions of the same artifact.\",\"type\":\"string\"}",
             "\"task_id\",\"title\",\"revision\",\"preview\"")?,
@@ -257,6 +267,10 @@ priv fn invoke(mut station: bus_station.store.Station, agent: str, call: mcp.Too
         "ask_operator" => {
             let args = call.decode<AskArgs>()?
             mcp.Tool.Result.structured(bus_station.store.ask_operator(mut station, agent, args.task_id, args.request_id, args.question, args.choices, now)?)?
+        },
+        "request_manager_role" => {
+            let args = call.decode<RoleArgs>()?
+            mcp.Tool.Result.structured(bus_station.store.request_manager_role(mut station, agent, args.task_id, args.request_id, args.reason, now)?)?
         },
         "request_review" => {
             let args = call.decode<ReviewArgs>()?

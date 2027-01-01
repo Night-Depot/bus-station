@@ -180,9 +180,7 @@ priv fn plan_completion(s: Station, id: str, to: Option<str>, task_id: Option<st
     if review_blocks(s, task) {
         fail Error { message: "task is waiting for operator review; send DONE only after approval" }
     }
-    if managed_manager(s, id) {
-        let _ = require_manager_spec(s, id, task, .None)?
-    }
+    check_spec_before_done(s, id, task)?
     route.status = .Done
     .Some(move route)
 }
@@ -327,7 +325,7 @@ pub fn complete_root(mut s: Station, dispatcher: str, task: str, sender: str) ->
     if route.dispatcher != dispatcher || !route_owned_by(route, sender) || !active(route) {
         return true
     }
-    if managed_manager(s, sender) && !(try require_manager_spec(s, sender, task, .None)).is_ok() {
+    if !(try check_spec_before_done(s, sender, task)).is_ok() {
         return false
     }
     route.status = .Done

@@ -35,6 +35,8 @@ test "one look records what changed since the last one" {
         let _ = bus_station.store.reserve_many(mut app.station, "Coach", ["a.txt"], 1, now - 5.0)?
         assert recorded(mut app) == ["file_released Express: a.txt released by Express", "file_reserved Coach: a.txt reserved by Coach", "file_expired Coach: a.txt expired by Coach"]
         assert recorded(mut app).is_empty()
+        app.log.seen.agents.insert("Coach", .{ state: "||", role: "worker", online: true, archived: false })
+        assert recorded(mut app) == ["agent_role Coach: Coach is now orchestrator"]
         app.end_log("")
         assert recorded(mut app) == ["agent_exit Coach: Coach left as the station stopped", "agent_exit Express: Express left as the station stopped", "station_stop station: Station stopped"]
     }

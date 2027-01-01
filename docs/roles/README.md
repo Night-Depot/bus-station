@@ -49,6 +49,10 @@ native tool permissions.
 - **Small, clear change:** You → Dispatcher → Orchestrator → Worker if useful.
 - **Large or cross-feature change:** You → Dispatcher → Manager → spec review →
   approved revision → Orchestrators → Workers.
+- **One change that needs a spec** by the project's rules: You → Dispatcher →
+  Orchestrator → spec review → approved revision → the same Orchestrator.
+- **A small task that turns out to be large:** the orchestrator asks to become its
+  manager, and you decide on a card. See [Orchestrator](orchestrator.md#the-task-turns-out-to-be-large).
 - **Existing work:** an update stays on its original task ID and goes to the
   current owner. A worker's unresolved question goes through Dispatcher, not a
   new assignment. Results go back through the parent chain.

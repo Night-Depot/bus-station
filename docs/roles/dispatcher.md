@@ -14,8 +14,9 @@ preserves the operator's intent and decisions rather than substituting its own.
    than one task matches, ask the operator to choose rather than spawning a
    duplicate. A response to a specific agent question goes back to its requester.
 3. For a small or medium, self-contained change, use the matching orchestrator
-   or spawn one directly. For work that needs a spec and coordination across
-   substantial feature boundaries, route it to a manager.
+   or spawn one directly. For work with several substantial parts that
+   need a common spec and coordination, route it to a manager. A spec alone is no
+   reason for a manager: an orchestrator can write one.
 4. If the message is genuinely relevant to all agents, select a broadcast. The
    station posts the operator's exact text to the global channel, without a task
    or a new agent. Judge by meaning, not keywords; ask if the audience is

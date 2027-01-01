@@ -144,3 +144,202 @@ test "routing cards use actual launch scope and keep metadata operator-scoped" {
     assert operator_tasks(s, "You")?[0].agents_active == 1
     assert !(try operator_tasks(s, "Alpha")).is_ok()
 }
+
+priv const TO_MANAGER: str = "Make it a Manager"
+priv const TO_STAY: str = "Keep it an Orchestrator"
+
+priv fn route_of(s: Station, task: str) -> Route fails { Error } {
+    let .Some(route) = s.routes.lookup(task) else { fail Error { message: "no route" } }
+    route
+}
+
+/// An orchestrator of the Dispatcher that works on its claimed task.
+priv fn working_owner(mut s: Station, task: str) -> str fails { Error } {
+    let owner = launched_owner(mut s, task)?
+    let _ = claim_task(mut s, owner, task, route_of(s, task)?.assignment_seq)?
+    owner
+}
+
+priv fn ask_role(mut s: Station, id: str, task: str, request: str) -> Message fails { Error } {
+    request_manager_role(mut s, id, task, request, "the import, the API and the page need owners of their own", 100.0)?
+}
+
+/// The request as a card of the operator.
+priv fn role_card(mut s: Station, id: str, task: str, request: str) -> u64 fails { Error } {
+    relay(mut s, ask_role(mut s, id, task, request)?.seq, "You")?.seq
+}
+
+priv fn role_error(mut s: Station, id: str, task: str) -> str {
+    let _ = ask_role(mut s, id, task, "refused") catch { Error { message } => return message }
+    "accepted"
+}
+
+/// Whether the next delivery starts a Manager, after reading everything before it.
+priv fn starts_as_manager(mut s: Station, id: str) -> bool fails { Error } {
+    let .Some(next) = managed_next_private(s, id)? else { return become_manager(mut s, id, .None) }
+    become_manager(mut s, id, .Some(next.seq))
+}
+
+test "an orchestrator of the Dispatcher asks for the Manager role once with a question of the station" {
+    let s = archive_fixture()?
+    let owner = launched_owner(mut s, "a")?
+    assert role_error(mut s, owner, "a").contains("claim this task first")
+    let _ = claim_task(mut s, owner, "a", route_of(s, "a")?.assignment_seq)?
+    let asked = ask_role(mut s, owner, "a", "role")?
+    assert asked.body == "QUESTION | $owner thinks this task is too much for one Orchestrator: the import, the API and the page need owners of their own. Make it the Manager of this task?"
+    assert is_structured_operator_question(s, "DispatchDesk", asked.seq)
+    assert ask_role(mut s, owner, "a", "role")?.seq == asked.seq
+    assert !(try request_manager_role(mut s, owner, "a", "role", "another reason", 100.0)).is_ok()
+    assert role_error(mut s, owner, "a").contains("already waits")
+    let _ = relay(mut s, asked.seq, "You")?
+    assert operator_questions(s, "You")?[0].choices == [TO_MANAGER, TO_STAY]
+    for reason in ["", " x", "two\nlines", "x".repeat(181)] {
+        assert !(try request_manager_role(mut s, owner, "a", "bad", reason, 100.0)).is_ok()
+    }
+    // The longest name and reason still fit into one question.
+    assert std.text.char_count(role_question("n".repeat(80), "x".repeat(180))) <= 350
+    assert role_question("A", "Too big!").contains("Orchestrator: Too big! Make")
+}
+
+test "only an orchestrator that the Dispatcher launched for its own task can ask for the Manager role" {
+    let s = archive_fixture()?
+    let owner = working_owner(mut s, "a")?
+    let other = working_owner(mut s, "b")?
+    assert role_error(mut s, owner, "b").contains("claim this task first")
+    assert role_error(mut s, owner, "none").contains("claim this task first")
+    let worker = allocate_child(mut s, owner, "worker", "part", "a", 100.0)?
+    record_managed_launch(mut s, owner, worker, "a")?
+    // Joined by itself, so the station cannot change what it is told.
+    let _ = original(mut s, "manual")?
+    let manual = assign_root(mut s, "DispatchDesk", "manual", "Alpha", .None, 100.0)?
+    let _ = claim_task(mut s, "Alpha", "manual", manual.seq)?
+    for (id, task) in [(worker, "a"), ("Alpha", "manual"), ("DispatchDesk", "a"), ("You", "a")] {
+        assert role_error(mut s, id, task).contains("only an Orchestrator that the station started")
+    }
+    let manager = allocate_child(mut s, "DispatchDesk", "manager", "root", "c", 100.0)?
+    record_managed_launch(mut s, "DispatchDesk", manager, "c")?
+    assert role_error(mut s, manager, "c").contains("only an Orchestrator that the station started")
+    let below = allocate_child(mut s, manager, "orchestrator", "part", "c", 100.0)?
+    record_managed_launch(mut s, manager, below, "c")?
+    assert role_error(mut s, below, "c").contains("tell your Manager")
+    let _ = publish(mut s, other, "done", "DONE | ok", .Some("DispatchDesk"), .Some("b"), 100.0)?
+    assert role_error(mut s, other, "b").contains("claim this task first")
+}
+
+test "the operator's exact choice makes the orchestrator a Manager from the turn that delivers it" {
+    let s = archive_fixture()?
+    let owner = working_owner(mut s, "a")?
+    let worker = allocate_child(mut s, owner, "worker", "part", "a", 100.0)?
+    let card = role_card(mut s, owner, "a", "role")?
+    assert !become_manager(mut s, owner, .None)
+    let earlier = publish(mut s, worker, "half", "PROGRESS | half", .Some(owner.clone()), .Some("a"), 100.0)?
+    let _ = operator_choose_question(mut s, "You", card, "yes", TO_MANAGER, 100.0)?
+    assert registered(s, owner, "orchestrator")
+    assert role_error(mut s, owner, "a").contains("already made you the Manager")
+    // A turn that still runs keeps its role, but it cannot close the task without the spec.
+    let early = try publish(mut s, owner, "early", "DONE | no spec", .Some("DispatchDesk"), .Some("a"), 100.0)
+    assert early is .Err(refused) && refused.message.contains("made you the Manager")
+    assert !complete_root(mut s, "DispatchDesk", "a", owner)
+    assert managed_next_private(s, owner)? is .Some(first) && first.seq == earlier.seq
+    assert !starts_as_manager(mut s, owner)?
+    managed_ack_private(mut s, owner, earlier.seq)?
+
+    let restored = std.json.decode<SavedStation>(std.json.encode(s.save()))?.restore()
+    assert starts_as_manager(mut restored, owner)?
+    assert starts_as_manager(mut s, owner)?
+    assert !starts_as_manager(mut s, owner)?
+    let .Some(answer) = managed_next_private(s, owner)? else { assert false; return }
+    assert answer.body.starts_with("ANSWER | ref=") && answer.body.contains("| from=You\n$TO_MANAGER\nSTATION | You are now the Manager of this task.")
+    assert made_manager_by(s, owner, answer.seq) && !made_manager_by(s, owner, earlier.seq) && !made_manager_by(s, worker, answer.seq)
+    assert registered(s, owner, "manager") && std.json.encode(responsibility_directory(s, 100.0)).contains("\"id\":\"$owner\",\"role\":\"manager\"")
+    assert route_of(s, "a")?.status == .Started
+
+    // The rules of a Manager hold from here on, and its worker can still report.
+    assert !(try can_spawn(s, owner, "worker")).is_ok() && (try can_spawn(s, owner, "orchestrator")).is_ok()
+    assert channel(s, owner, .Some("Beta"))? == pair(owner, "Beta")
+    let _ = publish(mut s, worker, "rest", "RESULT | built", .Some(owner.clone()), .Some("a"), 100.0)?
+    assert !(try publish(mut s, owner, "done", "DONE | no spec", .Some("DispatchDesk"), .Some("a"), 100.0)).is_ok()
+    let _ = request_review(mut s, owner, "a", "Plan", "r1", "the plan", REVIEW_A, 100.0, true)?
+    decide_review(mut s, "You", REVIEW_A, "r1", true, "", 100.0)?
+    assert check_manager_delegation(s, owner, "a", .Some(ApprovedSpec { review_id: REVIEW_A, revision: "r1" }))?
+    let _ = publish(mut s, owner, "done", "DONE | built", .Some("DispatchDesk"), .Some("a"), 100.0)?
+    assert role_error(mut s, owner, "a").contains("only an Orchestrator")
+}
+
+test "a declined request is not repeated until the operator updates the task" {
+    let s = archive_fixture()?
+    let owner = working_owner(mut s, "a")?
+    let card = role_card(mut s, owner, "a", "role")?
+    let _ = operator_choose_question(mut s, "You", card, "no", TO_STAY, 100.0)?
+    assert !starts_as_manager(mut s, owner)?
+    let .Some(answer) = managed_next_private(s, owner)? else { assert false; return }
+    assert answer.body.contains("$TO_STAY\nSTATION | You stay the Orchestrator of this task.")
+    assert role_error(mut s, owner, "a").contains("declined")
+    // It can still write a spec that the project requires, and finish after the approval.
+    let _ = request_review(mut s, owner, "a", "Spec", "r1", "the spec", REVIEW_A, 100.0)?
+    decide_review(mut s, "You", REVIEW_A, "r1", true, "", 100.0)?
+    assert (try check_spec_before_done(s, owner, "a")).is_ok() && !review_blocks(s, "a")
+    let _ = operator_followup(mut s, "You", "a", "more", "Also change the API", 100.0)?
+    assert role_error(mut s, owner, "a") == "accepted"
+}
+
+test "a typed yes, a look-alike question and a forwarded reply change no role" {
+    let s = archive_fixture()?
+    let owner = working_owner(mut s, "a")?
+    let card = role_card(mut s, owner, "a", "role")?
+    let _ = operator_answer_question(mut s, "You", card, "typed", "yes", 100.0)?
+    assert !starts_as_manager(mut s, owner)?
+    let .Some(answer) = managed_next_private(s, owner)? else { assert false; return }
+    assert answer.body.contains("yes\nSTATION | You stay the Orchestrator of this task: only the exact choice")
+    managed_ack_private(mut s, owner, answer.seq)?
+
+    // The same words in an ordinary question of the agent.
+    let text = role_question(owner, "the import, the API and the page need owners of their own")
+    let fake = ask_operator(mut s, owner, "a", "fake", text, [TO_MANAGER, TO_STAY], 100.0)?
+    assert !(try ask_role(mut s, owner, "a", "fake")).is_ok()
+    let _ = operator_choose_question(mut s, "You", relay(mut s, fake.seq, "You")?.seq, "fake", TO_MANAGER, 100.0)?
+    assert !starts_as_manager(mut s, owner)?
+    let .Some(plain) = managed_next_private(s, owner)? else { assert false; return }
+    assert plain.body.ends_with("from=You\n$TO_MANAGER")
+
+    // Free text was no decision, so the agent may ask again. The Dispatcher's
+    // model cannot choose which chat message answers this.
+    let again = role_card(mut s, owner, "a", "again")?
+    let chat = tell(mut s, "You", "chat", TO_MANAGER, .Some("chat"))?
+    assert !(try relay(mut s, chat, owner, .Some("a"))).is_ok()
+    assert open_cards(s)? == [again]
+    // In the chat itself the operator answers the last question of the Dispatcher.
+    assert dispatch_plain_answer(mut s, "DispatchDesk", chat, 100.0)?
+    managed_ack_private(mut s, owner, plain.seq)?
+    assert starts_as_manager(mut s, owner)?
+}
+
+test "a request whose task ended, moved on or lost its agent makes nobody a Manager" {
+    for ending in ["done", "stopped", "moved", "blocked"] {
+        let s = archive_fixture()?
+        let owner = working_owner(mut s, "a")?
+        let card = role_card(mut s, owner, "a", "role")?
+        match ending {
+            "done" => { let _ = publish(mut s, owner, "done", "DONE | small after all", .Some("DispatchDesk"), .Some("a"), 100.0)? },
+            "stopped" => set_managed_status(mut s, owner, "stopped")?,
+            "blocked" => block_owned_root_tasks(mut s, owner, 100.0)?,
+            _ => {
+                let route = route_of(s, "a")?
+                route.owner = .Some("Beta")
+                s.routes.insert("a", move route)
+            },
+        }
+        assert open_cards(s)?.is_empty()
+        assert !(try operator_choose_question(mut s, "You", card, "late", TO_MANAGER, 100.0)).is_ok()
+        assert !become_manager(mut s, owner, .None) && registered(s, owner, "orchestrator")
+    }
+    // The agent failed between the answer and its next turn.
+    let s = archive_fixture()?
+    let owner = working_owner(mut s, "a")?
+    let card = role_card(mut s, owner, "a", "role")?
+    let _ = operator_choose_question(mut s, "You", card, "yes", TO_MANAGER, 100.0)?
+    block_owned_root_tasks(mut s, owner, 100.0)?
+    assert !become_manager(mut s, owner, .None) && registered(s, owner, "orchestrator")
+    // The unused permission does not hold back its next task.
+    assert (try check_spec_before_done(s, owner, "b")).is_ok()
+}

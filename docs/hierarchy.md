@@ -5,7 +5,7 @@
 See the [role contracts](roles/README.md) for detailed responsibilities, the spec review gate, and what the preview enforces.
 - **Dispatcher**: the only human-facing agent. Classifies each incoming request, routes it using a compact responsibility directory, forwards the original request, and relays product questions or requested results. It never implements, plans a large task, reviews a diff, or reads general conversation history.
 - **Manager**: optional per large goal. Preserves the goal, decomposes it into coherent responsibilities, spawns orchestrators, handles dependencies and checks final results against requirements.
-- **Orchestrator**: owns a bounded responsibility, plans implementation, spawns workers if useful, integrates and verifies their work. Can handle small tasks without a manager.
+- **Orchestrator**: owns a bounded responsibility, plans implementation, spawns workers if useful, integrates and verifies their work. Can handle small tasks without a manager, and writes a spec itself if the project or the operator requires one.
 - **Worker**: executes a bounded assignment and reports to its parent. Cannot spawn children.
 
 All agents send questions to Dispatcher. Dispatcher routes technical questions to the relevant owner (prefer the existing parent if appropriate); only unresolved user intent, product choices or authorization requests reach the human. No agent treats a peer's message as permission to exceed its assignment.
@@ -16,6 +16,7 @@ The station, not an LLM conversation, owns the current directory: identity, role
 ## Routing and process ownership
 - Small new task: Dispatcher → one orchestrator (reuse matching owner, otherwise spawn).
 - Large, multi-responsibility task: Dispatcher → Manager → orchestrators → workers.
+- Small task that turns out to be large: its orchestrator asks for the Manager role, and only the operator's answer on that card makes the station change it. The agent keeps its identity, conversation, model and task.
 - Existing task: Dispatcher routes follow-ups to its owner, not a new agent.
 - Worker result → parent; orchestrator result → manager or Dispatcher; Manager result → Dispatcher → user.
 - Explicit questions → Dispatcher; answer routed back to original requester with correlation.

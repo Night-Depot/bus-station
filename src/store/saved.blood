@@ -26,6 +26,7 @@ pub struct SavedStation {
     priv question_choices: Vec<Numbered<Vec<str>>>
     priv forwarded_questions: Vec<ForwardedQuestion>
     priv question_answers: Vec<Numbered<u64>>
+    priv role_requests: Vec<RoleRequest> = []
     priv followups: Vec<Numbered<str>>
     priv archived_agents: Vec<str>
     priv archived_tasks: Vec<str>
@@ -59,7 +60,7 @@ pub fn Station.save(s: Station) -> SavedStation {
         launches: s.launches.clone(), reviews: s.reviews.clone(), amendments: s.amendments.clone(),
         managed_receipts: s.managed_receipts.clone(), question_choices: numbered(s.question_choices),
         forwarded_questions: s.forwarded_questions.clone(), question_answers: numbered(s.question_answers),
-        followups: numbered(s.followups), archived_agents: s.archived_agents.items(), archived_tasks: s.archived_tasks.items(),
+        role_requests: s.role_requests.clone(), followups: numbered(s.followups), archived_agents: s.archived_agents.items(), archived_tasks: s.archived_tasks.items(),
         semantic_titles: s.semantic_titles.clone(), references: s.references.clone(),
     }
 }
@@ -72,7 +73,7 @@ pub fn SavedStation.restore(s: SavedStation) -> Station {
         launches: s.launches.clone(), reviews: s.reviews.clone(), amendments: s.amendments.clone(),
         managed_receipts: s.managed_receipts.clone(), question_choices: by_number(s.question_choices),
         forwarded_questions: s.forwarded_questions.clone(), question_answers: by_number(s.question_answers),
-        followups: by_number(s.followups), archived_agents: names(s.archived_agents), archived_tasks: names(s.archived_tasks),
+        role_requests: s.role_requests.clone(), followups: by_number(s.followups), archived_agents: names(s.archived_agents), archived_tasks: names(s.archived_tasks),
         semantic_titles: s.semantic_titles.clone(), references: s.references.clone(),
     }
 }

@@ -106,7 +106,7 @@ priv const LINE_LIMIT: u64 = 2 * 1024 * 1024
 priv const STEP_LIMIT: u64 = 256 * 1024
 pub const TURN_MS: u64 = 900_000
 priv const DISPATCHER_TOOLS: str = "mcp__bus_station__send_private,mcp__bus_station__spawn_agent,mcp__bus_station__list_responsibilities,mcp__bus_station__forward_message,mcp__bus_station__set_responsibility,mcp__bus_station__set_task_status,mcp__bus_station__claim_task,mcp__bus_station__return_task"
-priv const AGENT_TOOLS: str = "$DISPATCHER_TOOLS,mcp__bus_station__reserve_file,mcp__bus_station__reserve_files,mcp__bus_station__renew_file,mcp__bus_station__renew_files,mcp__bus_station__release_file,mcp__bus_station__release_files,mcp__bus_station__list_reservations,mcp__bus_station__request_review,mcp__bus_station__review_status,mcp__bus_station__ask_operator"
+priv const AGENT_TOOLS: str = "$DISPATCHER_TOOLS,mcp__bus_station__reserve_file,mcp__bus_station__reserve_files,mcp__bus_station__renew_file,mcp__bus_station__renew_files,mcp__bus_station__release_file,mcp__bus_station__release_files,mcp__bus_station__list_reservations,mcp__bus_station__request_review,mcp__bus_station__review_status,mcp__bus_station__ask_operator,mcp__bus_station__request_manager_role"
 
 pub fn valid_model(id: str) -> bool {
     if id.is_empty() || id.len() > 160 || !std.text.is_ascii_alnum(id.byte(0)) {

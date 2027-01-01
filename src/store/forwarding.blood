@@ -133,6 +133,10 @@ priv fn forward_operator_reply(mut s: Station, dispatcher: str, original: Messag
     for link in s.forwarded_questions {
         if link.dispatcher == dispatcher && link.forwarded_seq < original.seq &&
             make_question(s, link, true)? is .Some(question) && question.task_id == related && question.asker == target {
+            // Here a model chose the message and the question.
+            if role_request(s, link.original_seq).is_some() {
+                fail Error { message: "only the operator answers a request for the Manager role, under that question" }
+            }
             open.push(question.seq)
         }
     }
@@ -167,6 +171,7 @@ pub fn dispatch_plain_answer(mut s: Station, dispatcher: str, seq: u64, now: f64
         }
         let reply = plan_answer(s, link, question, source, now)?
         commit_post(mut s, reply)
+        settle_role_request(mut s, link.original_seq, source.body, reply.seq)
         s.question_answers.insert(last, seq)
         return true
     }
