@@ -1,3 +1,4 @@
+/// The main loop of a running station: its window, its text output and operator events.
 namespace bus_station
 
 // A log and the station's public text show this much recent traffic.

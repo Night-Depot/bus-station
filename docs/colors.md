@@ -1,6 +1,6 @@
 # Colours
 
-The palette of the terminal UI. The values live only in `src/dashboard_colors.blood`; views name a tone and never write a colour code.
+The palette of the terminal UI. The values live only in `src/dashboard/colors.blood`; views name a tone and never write a colour code.
 
 ## Base
 
@@ -35,7 +35,7 @@ The background is always the terminal's own, by the operator's decision: never s
 
 ## Rules
 
-- Choose a tone by its meaning, not by its look. Add a new one only for a new meaning, here and in `src/dashboard_colors.blood`.
+- Choose a tone by its meaning, not by its look. Add a new one only for a new meaning, here and in `src/dashboard/colors.blood`.
 - Colour never carries a state alone: keep the word or the mark (`Blocked`, `●`, `×`) beside it.
 - Focus and selection are the same colours in reverse.
 - `NO_COLOR` or `TERM=dumb` turns off every colour.

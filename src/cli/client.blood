@@ -1,3 +1,4 @@
+/// The commands that talk to a running station: `connect`, `call`, `watch`, `search` and `dashboard`.
 namespace bus_station
 
 pub struct ClientIdentity {

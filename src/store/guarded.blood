@@ -1,3 +1,4 @@
+/// The lease check before `apply_file` replaces a file.
 namespace bus_station.store
 
 /// Validate the exact spelling and live generation used for guarded edits.

@@ -1,3 +1,4 @@
+/// Parents, responsibilities and states of agents, and who may spawn whom.
 namespace bus_station.store
 
 @derive(std.Json)

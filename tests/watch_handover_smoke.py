@@ -57,7 +57,7 @@ def assert_nothing_leaked(fixture):
 
 
 def verify(binary, fixture):
-    sources = {name: fixture.source / "src" / name for name in ("store.blood", "dashboard_keys.blood", "dashboard_screen.blood", "dashboard_board.blood")}
+    sources = {name: fixture.source / "src" / name for name in ("store/station.blood", "dashboard/keys.blood", "dashboard/screen.blood", "dashboard/board.blood")}
     originals = {name: path.read_text() for name, path in sources.items()}
 
     def edit(name, old, new):
@@ -95,9 +95,9 @@ def verify(binary, fixture):
         listening.start()
 
         # The key, the prompt of the draft and a rule of the core change at once.
-        edit("dashboard_keys.blood", "if byte >= 32 && byte < 127 {", "if byte == '%' { return .Some(Key { code: .Char(64) }) }\n            if byte >= 32 && byte < 127 {")
-        edit("dashboard_screen.blood", '"To dispatcher › "', '"New prompt › "')
-        edit("store.blood", "peer is not registered", "nobody here has that name")
+        edit("dashboard/keys.blood", "if byte >= 32 && byte < 127 {", "if byte == '%' { return .Some(Key { code: .Char(64) }) }\n            if byte >= 32 && byte < 127 {")
+        edit("dashboard/screen.blood", '"To dispatcher › "', '"New prompt › "')
+        edit("store/station.blood", "peer is not registered", "nobody here has that name")
         screen.expect("Station update is ready and waits for your permission decision", "To dispatcher › unsent words")
         time.sleep(2)
         assert answers() == {}, "a waiting request was decided"
@@ -133,7 +133,7 @@ def verify(binary, fixture):
         # Several more replacements leave no descriptors and no old programs behind.
         before = descriptors(host.pid)
         for number in (3, 4, 5):
-            edit("dashboard_board.blood", watch.TITLE if number == 3 else f"Board {number - 1}", f"Board {number}")
+            edit("dashboard/board.blood", watch.TITLE if number == 3 else f"Board {number - 1}", f"Board {number}")
             screen.expect(f"Station {number} active", f"Board {number}", "second # @line")
         assert descriptors(host.pid) <= before, (before, descriptors(host.pid))
         programs = [path.name for path in fixture.scratch.glob(".bus-station-build*/station-*")]
@@ -162,7 +162,7 @@ def verify(binary, fixture):
 
 def verify_codex(binary, fixture):
     """The card of a Codex hook postpones the new version, whose agents still ask through it."""
-    board = fixture.source / "src" / "dashboard_board.blood"
+    board = fixture.source / "src" / "dashboard/board.blood"
 
     def entries(key, value):
         return [entry for entry in fixture.launches() if entry.get(key) == value]
@@ -206,7 +206,7 @@ def verify_codex(binary, fixture):
 
 def verify_signal(binary, fixture):
     """A signal that arrives while the final state is checked still ends the station."""
-    main, board = fixture.source / "src" / "main.blood", fixture.source / "src" / "dashboard_board.blood"
+    main, board = fixture.source / "src" / "main.blood", fixture.source / "src" / "dashboard/board.blood"
     old = "return check_station_state()? }"
     assert old in main.read_text()
 

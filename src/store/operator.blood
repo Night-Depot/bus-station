@@ -1,3 +1,4 @@
+/// The operator's chat with the Dispatcher and the snapshot of the dashboard.
 namespace bus_station.store
 
 @derive(std.Json)

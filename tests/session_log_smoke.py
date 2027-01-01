@@ -275,7 +275,7 @@ def verify_slow_exit(binary, fixture):
 
 def verify_swap(binary, fixture):
     """New versions take the station over while an agent prints and the store fails: one complete session."""
-    board = fixture.source / "src" / "dashboard_board.blood"
+    board = fixture.source / "src" / "dashboard/board.blood"
     original = board.read_text()
     main = fixture.source / "src" / "main.blood"
     entry = main.read_text()
@@ -356,7 +356,7 @@ def verify_swap(binary, fixture):
     reloads = [(row["stage"], row["version"]) for row in rows if row["event"] == "reload" and row["stage"] != "slow"]
     assert reloads == [("build_started", "1"), ("active", "1"), ("build_started", "2"), ("active", "2"), ("build_started", "3"),
         ("build_failed", "3"), ("build_started", "4"), ("refused", "4"), ("build_started", "5"), ("active", "5")], reloads
-    assert "dashboard_board.blood" in store.find("reload", stage="build_failed")[0]["_msg"]
+    assert "dashboard/board.blood" in store.find("reload", stage="build_failed")[0]["_msg"]
     everything = json.dumps(store.records)
     for token in tokens:
         assert token not in everything and token.rsplit("-", 1)[0] not in everything, token

@@ -92,8 +92,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bus_station.
 def build_driver(project, compiler, root):
     source = root / "source"
     source.mkdir()
-    for path in [*project.glob("src/*.blood"), project / "package.blood", project / "package.lock"]:
-        shutil.copyfile(path, source / path.name)
+    shutil.copytree(project / "src", source / "src")
+    for name in ("package.blood", "package.lock"):
+        shutil.copyfile(project / name, source / name)
     (source / "managed_driver.blood").write_text(DRIVER)
     driver = root / "driver"
     subprocess.run(

@@ -16,6 +16,7 @@ os.environ["BUS_STATION_LOG_PORT"] = "1"
 PROJECT = Path(__file__).resolve().parent.parent
 # What each smoke takes: the binary, the compiler, or a server command.
 SMOKES = {
+    "tests/source_map_smoke.py": "",
     "tests/managed_watch_smoke.py": "binary compiler",
     "tests/watch_station_smoke.py": "binary compiler",
     "tests/watch_menu_smoke.py": "binary compiler",

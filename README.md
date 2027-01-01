@@ -182,7 +182,7 @@ blood --frozen build -o /tmp/bus-station-dev
 python3 tests/run_smokes.py /tmp/bus-station-dev --jobs 3
 ```
 
-The smoke tests need Python 3 and start no real models. [WATCH.md](WATCH.md) describes `--watch`, which rebuilds and replaces a running station while you develop it, and [docs/session-logs.md](docs/session-logs.md) the session logs that it writes.
+[src/README.md](src/README.md) is a map of the source, for people and for coding agents. The smoke tests need Python 3 and start no real models. [WATCH.md](WATCH.md) describes `--watch`, which rebuilds and replaces a running station while you develop it, and [docs/session-logs.md](docs/session-logs.md) the session logs that it writes.
 
 ## License
 

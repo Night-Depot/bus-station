@@ -1,3 +1,4 @@
+/// The tasks as the dashboard lists them.
 namespace bus_station.store
 
 @derive(std.Json)

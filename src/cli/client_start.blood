@@ -1,3 +1,4 @@
+/// `connect --start`: starts a station when none listens on the port.
 namespace bus_station
 
 priv fn listener_present(port: u16) -> bool needs { std.sys.Net } fails { CliError } {

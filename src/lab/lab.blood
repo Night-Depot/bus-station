@@ -1,3 +1,4 @@
+/// `--test-data` and `ux-lab`: the operator screen over simulated agents.
 namespace bus_station
 
 /// The operator screen over a synthetic station: no listener, agent or model.

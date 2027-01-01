@@ -1,3 +1,4 @@
+/// Root tasks: their owner, claim, return, reroute and completion.
 namespace bus_station.store
 
 priv const MAX_REROUTES: u64 = 2

@@ -111,9 +111,9 @@ class Fixture:
         bin_dir = root / "bin"
         for folder in (self.source, self.launch_dir, self.notes, self.scratch, home, bin_dir):
             folder.mkdir()
-        (self.source / "src").mkdir()
-        for source in [*project.glob("src/*.blood"), project / "package.blood", project / "package.lock"]:
-            shutil.copyfile(source, self.source / source.relative_to(project))
+        shutil.copytree(project / "src", self.source / "src")
+        for name in ("package.blood", "package.lock"):
+            shutil.copyfile(project / name, self.source / name)
         self.files = sorted(path.name for path in self.source.iterdir())
         for name in ("claude", "codex"):
             fake = bin_dir / name
@@ -249,7 +249,7 @@ def assert_private(binary, port, worker):
 
 
 def verify_reload(binary, fixture):
-    board = fixture.source / "src" / "dashboard_board.blood"
+    board = fixture.source / "src" / "dashboard/board.blood"
     original = board.read_text()
     with operator_station(binary, fixture, "--dispatcher-model", "sonnet") as (host, screen, port):
         screen.expect("Station 1 active", TITLE, "Settings · Sonnet")
@@ -479,8 +479,8 @@ def drain_until(master, mark):
 
 def verify_refused_versions(binary, fixture):
     """A version that cannot go on with the state never replaces the running one."""
-    main, board = fixture.source / "src" / "main.blood", fixture.source / "src" / "dashboard_board.blood"
-    saved, screen_state = fixture.source / "src" / "protocol_saved.blood", fixture.source / "src" / "dashboard_saved.blood"
+    main, board = fixture.source / "src" / "main.blood", fixture.source / "src" / "dashboard/board.blood"
+    saved, screen_state = fixture.source / "src" / "protocol/saved.blood", fixture.source / "src" / "dashboard/saved.blood"
     originals = {path: path.read_text() for path in (main, board, saved, screen_state)}
 
     def change(path, old, new):

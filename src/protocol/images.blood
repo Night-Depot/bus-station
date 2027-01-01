@@ -1,3 +1,4 @@
+/// Images that the operator attaches to messages.
 namespace bus_station.protocol
 
 /// Image bytes are kept beside their operator message, outside message history.

@@ -1,3 +1,4 @@
+/// Entry point: arguments, help and the choice of a command.
 namespace bus_station
 
 pub const DEFAULT_PORT: u64 = 8766

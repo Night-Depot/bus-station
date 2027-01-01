@@ -1,3 +1,4 @@
+/// Questions of agents to the operator, with choices and answers.
 namespace bus_station.store
 
 @derive(std.Json)

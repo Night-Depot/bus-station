@@ -291,8 +291,9 @@ def main():
         root = Path(folder).resolve()
         source = root / "source"
         source.mkdir()
-        for path in [*project.glob("src/*.blood"), project / "package.blood", project / "package.lock"]:
-            shutil.copyfile(path, source / path.name)
+        shutil.copytree(project / "src", source / "src")
+        for name in ("package.blood", "package.lock"):
+            shutil.copyfile(project / name, source / name)
         (source / "approval_driver.blood").write_text(DRIVER)
         commands = root / "commands"
         commands.mkdir()

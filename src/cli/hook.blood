@@ -1,3 +1,4 @@
+/// `hook` and `hook-config`: unread-message notices for the hooks of Claude Code and Codex.
 namespace bus_station
 
 @derive(std.Json)

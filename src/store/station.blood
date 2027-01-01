@@ -1,3 +1,4 @@
+/// The `Station` state: identities, channels, messages, read positions and file leases.
 namespace bus_station.store
 
 pub struct Error {

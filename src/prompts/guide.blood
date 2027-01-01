@@ -1,3 +1,4 @@
+/// The protocol texts that agents get from the station over MCP and from `guide`.
 namespace bus_station
 
 /// The protocol of agents that connect themselves.

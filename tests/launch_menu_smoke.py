@@ -106,8 +106,8 @@ class Menu:
 def verify(project, compiler):
     with tempfile.TemporaryDirectory(prefix="bus-station-launch-menu-") as directory:
         fixture = Path(directory)
-        for name in ("launcher.blood", "dashboard_colors.blood", "dashboard_keys.blood", "operator_ui.blood"):
-            shutil.copyfile(project / "src" / name, fixture / name)
+        for name in ("cli/launcher.blood", "dashboard/colors.blood", "dashboard/keys.blood", "dashboard/operator_ui.blood"):
+            shutil.copyfile(project / "src" / name, fixture / Path(name).name)
         (fixture / "package.blood").write_text(
             'Package { name: "menu_fixture", toolchain: "0.0.26", entry: "menu_fixture.main" }\n')
         (fixture / "main.blood").write_text(HOST)

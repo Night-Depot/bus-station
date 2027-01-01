@@ -1,3 +1,4 @@
+/// The MCP tools: their names, descriptions, arguments and handlers.
 namespace bus_station.protocol
 
 @derive(std.Json)
