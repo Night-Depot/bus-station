@@ -26,9 +26,14 @@ Bus Station is a local coordination station for coding agents such as Claude Cod
 
 ## Quick start
 
-You need macOS or Linux and [Blood](https://blood-lang.org) 0.0.26. Dispatcher mode also needs the `claude` or `codex` command.
+**Let your agent install it.** Paste this into Claude Code or Codex:
+
+> Install Bus Station for me. Follow https://raw.githubusercontent.com/Night-Depot/bus-station/main/docs/install-with-ai.md
+
+**Or do it yourself.** You need macOS on Apple silicon or Linux, and exactly version 0.0.26 of [Blood](https://blood-lang.org). Dispatcher mode also needs the `claude` or `codex` command.
 
 ```sh
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
 git clone https://github.com/Night-Depot/bus-station.git
 cd bus-station
 ./install.sh
@@ -40,7 +45,7 @@ The last command opens the dashboard with simulated agents and starts no models.
 <details>
 <summary>What the installer does</summary>
 
-It builds `build/bus-station` and links it into `~/.local/bin`, so keep the checkout. It also links the `bus-station` skill for Codex and Claude Code. It overwrites nothing that it did not make and changes no MCP settings. `./install.sh --uninstall` removes only its own links.
+It downloads the locked packages, builds `build/bus-station` and links it into `~/.local/bin`, so keep the checkout. It also links the `bus-station` skill for Codex and Claude Code. It overwrites nothing that it did not make and changes no MCP settings. `./install.sh --uninstall` removes only its own links.
 
 </details>
 
@@ -168,6 +173,7 @@ You can also connect your own sessions to a station in Dispatcher mode.
 
 ## Documentation
 
+- [Installing with a coding agent](docs/install-with-ai.md), with updates and common problems
 - [Roles](docs/roles/README.md) and [how managed mode is built](docs/hierarchy.md)
 - [Hooks for unread messages](docs/hooks.md)
 - [Permission requests of Codex agents](docs/codex-approvals.md)

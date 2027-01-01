@@ -43,7 +43,8 @@ if [[ "$MODE" != "--skip-build" ]]; then
   FOUND="$("$BLOOD" --version)"
   [[ "$FOUND" == *"$WANTED"* ]] || { printf 'Blood %s is required, found: %s\n' "$WANTED" "$FOUND" >&2; exit 1; }
   mkdir -p "$ROOT/build"
-  (cd "$ROOT" && "$BLOOD" --frozen build --release -o "$BIN")
+  # A frozen build does not download the locked packages of a new machine.
+  (cd "$ROOT" && "$BLOOD" pkg fetch && "$BLOOD" --frozen build --release -o "$BIN")
 fi
 [[ -x "$BIN" && -f "$SKILL/SKILL.md" ]] || { printf '%s\n' 'Missing compiled binary or skill. Run ./install.sh without --skip-build.' >&2; exit 1; }
 mkdir -p "$(dirname "$BIN_LINK")" "$(dirname "$CODEX_LINK")" "$(dirname "$CLAUDE_LINK")"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run install.sh with a temporary HOME: links, repeat, collision, uninstall."""
+"""Run install.sh with a temporary HOME: links, repeat, collision, uninstall, build."""
 import argparse
 import os
 from pathlib import Path
@@ -46,7 +46,22 @@ def verify(binary):
         assert names() == [links[2]] and mine.read_text() == "mine", names()
         assert install("--uninstall").returncode == 0 and mine.read_text() == "mine"
         assert install("--nonsense").returncode == 2
-    print("install.sh links, repeats and uninstalls only its own names, and overwrites nothing.")
+        mine.unlink()
+
+        # A new machine has no package cache, and a frozen build does not fill it.
+        compiler, calls = Path(folder) / "blood", Path(folder) / "calls"
+        compiler.write_text(f"""#!/bin/sh
+[ "$1" = --version ] && {{ echo "blood 0.0.26"; exit; }}
+echo "$PWD $*" >> "{calls}"
+""")
+        compiler.chmod(0o755)
+        environment["BLOOD_EXE"] = str(compiler)
+        done = install()
+        assert done.returncode == 0 and names() == links, done
+        here = root.resolve()
+        assert calls.read_text().splitlines() == [
+            f"{here} pkg fetch", f"{here} --frozen build --release -o {here}/build/bus-station"], calls.read_text()
+    print("install.sh links, repeats and uninstalls only its own names, overwrites nothing, and fetches the packages before it builds.")
 
 
 if __name__ == "__main__":
