@@ -15,6 +15,10 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
+env:
+  # Port 1 is closed: a test never writes to a real session log.
+  BUS_STATION_LOG_PORT: "1"
+
 jobs:
   lint:
     name: Check and lint
@@ -30,13 +34,105 @@ jobs:
       - name: Lint
         run: blood --frozen lint
 
-  # Each platform goes its own way, so a wait for a macOS machine does not stop Linux.
-  linux:
-    name: Linux
-    uses: ./.github/workflows/platform.yml
-    with: { platform: linux-x86_64, os: ubuntu-24.04 }
+  unit:
+    name: Linux / Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - run: blood --frozen test
 
+  # The smokes run the program from this archive, and a release publishes the same one.
+  build:
+    name: Linux / Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Build
+        run: |
+          mkdir -p build
+          blood --frozen build --release -o build/bus-station
+      - name: Package
+        run: tools/package.sh build/bus-station dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bus-station-linux-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke:
+    name: Linux / Smoke ${{ matrix.group }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        # The groups of tests/run_smokes.py.
+        group: [install, station, dashboard, agents, watch]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The watch smokes count the open files of a station with lsof.
+      - name: Install lsof
+        if: matrix.group == 'watch'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lsof
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bus-station-linux-x86_64
+          path: dist
+      - run: tar -xzf dist/*.tar.gz -C dist
+      # One at a time: some of them build the program, and the machines are small.
+      - run: python3 tests/run_smokes.py dist/bus-station/build/bus-station --group ${{ matrix.group }} --jobs 1
+
+  # All on one machine: GitHub has few for macOS and gives up on a job that waits
+  # too long for one. Every group still runs after another one failed.
   macos:
     name: macOS
-    uses: ./.github/workflows/platform.yml
-    with: { platform: macos-arm64, os: macos-15 }
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Build
+        id: build
+        run: |
+          mkdir -p build
+          blood --frozen build --release -o build/bus-station
+      - name: Package
+        run: tools/package.sh build/bus-station dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bus-station-macos-arm64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      - name: Unit tests
+        run: blood --frozen test
+      - name: Smoke install
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/run_smokes.py build/bus-station --group install --jobs 1
+      - name: Smoke station
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/run_smokes.py build/bus-station --group station --jobs 1
+      - name: Smoke dashboard
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/run_smokes.py build/bus-station --group dashboard --jobs 1
+      - name: Smoke agents
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/run_smokes.py build/bus-station --group agents --jobs 1
+      - name: Smoke watch
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/run_smokes.py build/bus-station --group watch --jobs 1
