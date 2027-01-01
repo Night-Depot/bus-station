@@ -377,7 +377,7 @@ pub fn run_client_watch(inv: Invocation) needs { std.sys.Net, std.sys.Poll, std.
     }
 }
 
-pub fn run_client_dashboard(inv: Invocation) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { CliError, std.sys.IoError } {
+pub fn run_client_dashboard(inv: Invocation) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.os.Libc } fails { CliError, std.sys.IoError } {
     let limit = invocation_num(inv, "limit", 10)
     let watching = invocation_has(inv, "watch")
     let terminal = is_terminal(1)

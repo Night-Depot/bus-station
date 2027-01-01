@@ -250,7 +250,7 @@ pub struct Host<A> {
 }
 
 /// The reactor does not tell how many connections it has open.
-priv fn open_sockets() -> u64 needs { std.sys.Net } {
+priv fn open_sockets() -> u64 needs { std.sys.Net, std.os.Libc } {
     let count: u64 = 0
     for raw in 3..1024 {
         let fd = std.os.from_raw(raw.to_i32())
@@ -260,12 +260,12 @@ priv fn open_sockets() -> u64 needs { std.sys.Net } {
     count
 }
 
-pub fn Host.open<A: App>(listener: std.os.Fd, move app: A) -> Host<A>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+pub fn Host.open<A: App>(listener: view std.os.Fd, move app: A) -> Host<A>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
     let port = std.sys.Net.local_port(listener)?
     let fd = listener.borrow().raw_fd()
-    let socket = http.SocketTransport { listener: fd }
+    let socket = http.SocketTransport { listener: listener.borrow() }
     let reactor = http.Reactor.open(http.Config {
         max_body: BODY_LIMIT,
         idle_ms: 5000,
@@ -290,10 +290,10 @@ pub fn Host.application<A>(host: Host<A>) -> view A from { host } {
 
 /// Whether no client is connected. A new one waits in the listener. `others`
 /// are sockets that the caller has opened since.
-pub fn Host.is_idle<A>(host: Host<A>, others: u64) -> bool needs { std.sys.Net } { open_sockets() <= host.other_sockets + others }
+pub fn Host.is_idle<A>(host: Host<A>, others: u64) -> bool needs { std.sys.Net, std.os.Libc } { open_sockets() <= host.other_sockets + others }
 
 /// Serve what is waiting, or wait for at most `wait_ms`.
-pub fn Host.turn<A: App>(mut host: Host<A>, wait_ms: u64 = 100) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+pub fn Host.turn<A: App>(mut host: Host<A>, wait_ms: u64 = 100) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     host.reactor.wait_capped(host.now.ms, wait_ms)?
     host.now = host.clock.now()
     host.server.now = Time {

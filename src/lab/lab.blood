@@ -71,7 +71,7 @@ impl bus_station.transport.App for FixtureApp {
     fn disconnected(mut _app: FixtureApp, _connection: http.ConnId, _now: bus_station.transport.Time) {}
 }
 
-priv fn serve_fixture(listener: std.os.Fd, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+priv fn serve_fixture(listener: std.os.Fd, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let host = bus_station.transport.Host.open(listener, FixtureApp { body: body.clone() })?
     defer { host.close() }
     while !std.tasks.scope_cancelled() { host.turn(20)? }
@@ -89,7 +89,7 @@ priv fn refused_launch(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.
 
 /// What a launch prints when a station, a model server or an unrelated service
 /// holds its port. The listeners are loopback only, on ports the system picks.
-pub fn show_occupied_port() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+pub fn show_occupied_port() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc }
     fails { std.sys.IoError } {
     for (what, body) in [
         ("a running Bus Station", "{\"captured_at\":0.0,\"agents\":[],\"reservations\":[],\"global_messages\":[]}"),

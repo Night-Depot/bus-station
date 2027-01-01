@@ -36,7 +36,7 @@ check_link "$CODEX_LINK" "$SKILL"
 check_link "$CLAUDE_LINK" "$SKILL"
 if [[ "$MODE" != "--skip-build" ]]; then
   # The version that package.lock and the sources were checked with.
-  WANTED="0.0.26"
+  WANTED="0.0.30"
   BLOOD="${BLOOD_EXE:-$(command -v blood || true)}"
   if [[ -z "$BLOOD" && -x "$HOME/.blood/bin/blood" ]]; then BLOOD="$HOME/.blood/bin/blood"; fi
   [[ -n "$BLOOD" ]] || { printf 'Install Blood %s first, or set BLOOD_EXE.\n' "$WANTED" >&2; exit 1; }

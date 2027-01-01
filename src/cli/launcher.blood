@@ -86,7 +86,7 @@ priv fn port_from_env() -> Option<u16> needs { std.sys.Env } fails { bus_station
     .Some(number.to_u16())
 }
 
-priv fn size() -> (u64, u64) needs { std.sys.Tty } {
+priv fn size() -> (u64, u64) needs { std.sys.Tty, std.os.Libc } {
     let fd = std.os.from_raw(1)
     defer { let _ = std.os.into_raw(move fd) }
     let found = std.sys.Tty.winsize(fd) ?? std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 }
@@ -96,7 +96,7 @@ priv fn size() -> (u64, u64) needs { std.sys.Tty } {
 }
 
 priv fn run(mut poll: std.sys.Poller, signals: std.sys.SignalWatcher, color: bool) -> Option<Mode>
-    needs { std.sys.Poll, std.sys.Tty, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+    needs { std.sys.Poll, std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { std.sys.IoError } {
     let keys = bus_station.dashboard_keys.Decoder.new()
     let ready: Vec<std.sys.PollEvent> = []
     let bytes = std.bytes.Bytes.new()
@@ -133,7 +133,7 @@ priv fn run(mut poll: std.sys.Poller, signals: std.sys.SignalWatcher, color: boo
 /// input and output are a terminal. The terminal is restored on every return,
 /// also when a signal asks this process to stop.
 pub fn choose() -> Option<Launch>
-    needs { std.sys.Env, std.sys.Poll, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
+    needs { std.sys.Env, std.sys.Poll, std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.os.Libc }
     fails { bus_station.CliError, std.sys.IoError } {
     let port = port_from_env()?
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?

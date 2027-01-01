@@ -14,7 +14,7 @@ pub struct Terminal {
     last_read: u64,
 }
 
-pub fn Terminal.open() -> Terminal needs { std.sys.Poll, std.sys.Tty, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn Terminal.open() -> Terminal needs { std.sys.Poll, std.sys.Tty, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
     let mode = bus_station.operator_ui.set_raw()?
     errdefer { bus_station.operator_ui.restore(mode) ?? () }
     let poll = std.sys.Poll.open()?
@@ -59,14 +59,14 @@ pub fn Terminal.read(mut terminal: Terminal) -> Vec<bus_station.dashboard_keys.I
 pub fn Terminal.idle(terminal: Terminal) -> bool { terminal.decoder.idle() }
 
 /// Columns and rows; both are 0 when the terminal does not tell.
-pub fn Terminal.size(terminal: Terminal) -> (u64, u64) needs { std.sys.Tty } {
+pub fn Terminal.size(terminal: Terminal) -> (u64, u64) needs { std.sys.Tty, std.os.Libc } {
     let fd = std.os.from_raw(1)
     defer { let _ = std.os.into_raw(move fd) }
     let found = std.sys.Tty.winsize(fd) ?? std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 }
     (found.cols.to_u64(), found.rows.to_u64())
 }
 
-pub fn Terminal.close(mut terminal: Terminal) needs { std.sys.Poll, std.sys.Tty, std.sys.Stdio } {
+pub fn Terminal.close(mut terminal: Terminal) needs { std.sys.Poll, std.sys.Tty, std.sys.Stdio, std.os.Libc } {
     std.sys.Stdio.write_out("$MODES_OFF\x1b[?1049l") ?? ()
     std.sys.Poll.close(mut terminal.poll) ?? ()
     bus_station.operator_ui.restore(terminal.mode) ?? ()

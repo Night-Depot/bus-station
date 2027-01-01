@@ -45,13 +45,13 @@ pub struct Approval {
     pub lines: Vec<str>,
 }
 
-pub fn set_raw() -> std.sys.TtyMode needs { std.sys.Tty } fails { std.sys.IoError } {
+pub fn set_raw() -> std.sys.TtyMode needs { std.sys.Tty, std.os.Libc } fails { std.sys.IoError } {
     let fd = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move fd) }
     std.sys.Tty.raw_mode(fd)?
 }
 
-pub fn restore(mode: std.sys.TtyMode) needs { std.sys.Tty } fails { std.sys.IoError } {
+pub fn restore(mode: std.sys.TtyMode) needs { std.sys.Tty, std.os.Libc } fails { std.sys.IoError } {
     let fd = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move fd) }
     std.sys.Tty.restore(fd, mode)?

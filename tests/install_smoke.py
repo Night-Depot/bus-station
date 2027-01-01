@@ -54,7 +54,7 @@ def verify(binary):
         # A new machine has no package cache, and a frozen build does not fill it.
         compiler, calls = Path(folder) / "blood", Path(folder) / "calls"
         compiler.write_text(f"""#!/bin/sh
-[ "$1" = --version ] && {{ echo "blood 0.0.26"; exit; }}
+[ "$1" = --version ] && {{ echo "blood 0.0.30"; exit; }}
 echo "$PWD $*" >> "{calls}"
 """)
         compiler.chmod(0o755)
