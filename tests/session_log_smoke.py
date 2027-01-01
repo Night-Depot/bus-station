@@ -275,9 +275,9 @@ def verify_slow_exit(binary, fixture):
 
 def verify_swap(binary, fixture):
     """New versions take the station over while an agent prints and the store fails: one complete session."""
-    board = fixture.source / "dashboard_board.blood"
+    board = fixture.source / "src" / "dashboard_board.blood"
     original = board.read_text()
-    main = fixture.source / "main.blood"
+    main = fixture.source / "src" / "main.blood"
     entry = main.read_text()
     assert "return check_station_state()? }" in entry
     store = Store()

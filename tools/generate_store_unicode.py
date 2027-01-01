@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Emit the Blood station's canonical normalization tables from the Unicode UCD.
 
-Usage: python3 tools/generate_store_unicode.py /path/to/18.0.0/ucd > store_unicode.blood
+Usage: python3 tools/generate_store_unicode.py /path/to/18.0.0/ucd > src/store_unicode_data.blood
 Inputs: https://www.unicode.org/Public/18.0.0/ucd/UnicodeData.txt
         https://www.unicode.org/Public/18.0.0/ucd/DerivedNormalizationProps.txt
 Unicode Data Files are distributed under the Unicode License v3.

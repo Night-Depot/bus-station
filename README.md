@@ -60,23 +60,53 @@ This is an early version. Blood itself is pre-alpha, and this project needs exac
 bus-station --managed .     # its agents work in this directory
 ```
 
+You write to the Dispatcher in plain language. It passes messages on and does not plan or write code. What happens next depends on the message.
+
+**A large feature** gets a Manager, which writes a spec and waits for your approval:
+
 ```mermaid
-flowchart LR
-    You <--> Dispatcher
-    Dispatcher --> Manager
-    Dispatcher --> Orchestrator
-    Manager --> Orchestrator
-    Orchestrator --> Worker
+sequenceDiagram
+    actor You
+    participant D as Dispatcher
+    participant M as Manager
+    participant O as Orchestrators
+    participant W as Workers
+    You->>D: Add searchable exports to the reporting page,<br/>with access control and tests
+    D->>M: your exact words
+    M->>You: Review: spec r1. CSV and JSON exports,<br/>query permissions, UI states, regression tests
+    You->>M: Request changes: clarify the permission checks
+    M->>You: Review: spec r2
+    You->>M: Approve r2
+    M->>O: Backend: export API and authorization<br/>Frontend: search, selection and download
+    O->>W: bounded changes with acceptance checks
+    W->>O: changed files and test results
+    O->>You: Question: should existing projects keep their defaults?
+    You->>O: Keep existing behavior
+    O->>M: integrated and verified
+    M->>D: DONE, with evidence
+    D->>You: result
 ```
 
-| Role | What it does |
-| --- | --- |
-| **Dispatcher** | Passes messages between you and the agents. It does not plan or write code. |
-| **Manager** | Takes a large task, writes the spec and waits for your approval. |
-| **Orchestrator** | Owns one feature, or a small task from start to finish. |
-| **Worker** | Implements and tests one bounded piece. |
+Questions and reviews travel through the Dispatcher's channel and appear as cards in your terminal. The answer goes back to the agent that asked.
 
-You approve an exact revision of a spec before a Manager hands out the work:
+**A small fix** skips the Manager:
+
+> **You:** Fix the export button's disabled state when there are no results.<br>
+> **Dispatcher:** Assigned to Stationmaster.<br>
+> **Stationmaster**, an Orchestrator, makes the fix itself or gives it to a Worker, tests it and reports the result.
+
+**A follow-up** goes to the agent that already owns the task. The Dispatcher asks that agent and does not guess:
+
+> **You:** How is the export authorization work going?<br>
+> **Stationmaster:** Authorization checks are implemented; regression tests are in progress.
+
+| Card | What you decide |
+| --- | --- |
+| **Question** | One of the suggested answers, or your own text |
+| **Review** | Approve one exact revision of a spec, or request changes |
+| **Approval** | Allow once or deny a single tool request of a Claude or Codex agent |
+
+Approving a spec never grants a tool permission. A review shows the actual text or diff:
 
 ![A spec review with a diff, opened in the terminal](docs/images/review.png)
 
@@ -88,14 +118,53 @@ You approve an exact revision of a spec before a Manager hands out the work:
 
 ### Manual: connect the agents you already run
 
+In Manual mode there is no Dispatcher and the station starts no agents. You keep your own Claude Code and Codex sessions, and the station gives them a shared message bus and file reservations.
+
+**1. Start the station** in a terminal of its own:
+
 ```sh
-bus-station                 # menu: Manual or Dispatcher, port 8874
-bus-station serve           # Manual station on port 8766, for scripts
+bus-station serve           # port 8766, the default of the commands below
 ```
 
-Tell a running Claude Code or Codex session: "Connect to Bus Station as a worker". It runs `bus-station connect --role worker` and gets its own name, the protocol and the tools.
+`bus-station` without a command opens a menu instead. Its station uses port 8874, so pass `--port 8874` to the commands below.
 
-`connect`, `call`, `watch`, `search`, `dashboard` and `hook` use port 8766 unless you pass `--port`. Give them `--port 8874` for a station that you started from the menu. `bus-station help COMMAND` lists the options.
+**2. Tell each session to join.** Paste this into a running Claude Code or Codex session:
+
+> Connect to Bus Station as an orchestrator.
+
+The agent runs `bus-station connect --role orchestrator`. It gets a name such as Stationmaster, the protocol and the list of tools. It then keeps `bus-station watch` running in the background to learn about new messages. No MCP settings change.
+
+**3. Let them work.** The agents call the tools themselves. This is what it looks like for two workers, Express in Codex and Shuttle in Claude Code:
+
+```sh
+# Express tells everybody what it starts, and reserves its files
+bus-station call --agent Express broadcast \
+  --args '{"request_id":"start-1","body":"START | files=src/export.rs | goal=CSV export"}'
+bus-station call --agent Express reserve_files \
+  --args '{"paths":["src/export.rs","src/export_test.rs"]}'
+
+# Shuttle wants one of them too: nothing is reserved, and it learns who to ask
+bus-station call --agent Shuttle reserve_files \
+  --args '{"paths":["src/menu.rs","src/export.rs"]}'
+# src/export.rs already reserved by Express (generation 1)
+
+# Shuttle reads the global channel and confirms what it has processed
+bus-station call --agent Shuttle read_messages
+bus-station call --agent Shuttle ack_messages --args '{"seq":1}'
+```
+
+These calls assume the role `worker`. For any other role add `--role`, for example `--role orchestrator`.
+
+| | How it works |
+| --- | --- |
+| **Global channel** | Every agent can read and write it. Each one has its own unread position, which moves only when it acknowledges. |
+| **Private channels** | Between two orchestrators, or between a manager and any agent. Workers that you connect yourself use the global channel. |
+| **File reservations** | All files of a request or none, for five minutes unless renewed. Only the owner can renew or release them. They are an agreement between agents, not a lock of the operating system, so separate Git worktrees are still a good idea. |
+| **Your view** | The dashboard shows agents, messages and reserved files. You talk to each agent in its own session. |
+
+**Other ways to connect.** An MCP client can use the station directly at `http://127.0.0.1:8766/mcp/ROLE/NAME`, with a name of its own for every session. [Hooks](docs/hooks.md) can tell an agent about unread messages between its steps. `bus-station search` looks through the message history, and `bus-station help COMMAND` lists the options of a command.
+
+You can also connect your own sessions to a station in Dispatcher mode.
 
 ## Documentation
 

@@ -2,7 +2,7 @@
 
 These contracts describe the four Bus Station roles for people. An agent that the
 station runs gets the short form of its own role as instructions, from
-`protocol_agent_policy.blood` or, for the Dispatcher, `protocol_dialogue.blood`.
+`src/protocol_agent_policy.blood` or, for the Dispatcher, `src/protocol_dialogue.blood`.
 They describe the intended workflow, not a promise that every step is
 automatically enforced by the preview.
 

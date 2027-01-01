@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import tempfile
 import termios
@@ -32,8 +33,8 @@ class Project(watch.Fixture):
         tripwire.write_text(f'#!/bin/sh\necho "$@" >> "{self.compiled}"\nexit 1\n')
         tripwire.chmod(0o700)
         super().__init__(repository, tripwire, root)
-        for path in self.source.iterdir():
-            path.unlink()
+        shutil.rmtree(self.source)
+        self.source.mkdir()
         (self.source / "README").write_text("Another project\n")
         (self.source / "package.blood").write_text('Package {\n    name: "another"\n    deps: [\n        Dep {\n            name: "bus_station",\n        },\n    ]\n}\n')
         (root / "bin" / "blood").symlink_to(tripwire)

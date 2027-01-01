@@ -68,7 +68,7 @@ class Session:
 def verify(project, binary, compiler):
     with tempfile.TemporaryDirectory(prefix="bus-station-watch-live-") as scratch:
         fixture = Path(scratch)
-        for source in [*project.glob("*.blood"), project / "package.lock"]:
+        for source in [*project.glob("src/*.blood"), project / "package.blood", project / "package.lock"]:
             shutil.copyfile(source, fixture / source.name)
         board = fixture / "dashboard_board.blood"
         original = board.read_text()

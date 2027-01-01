@@ -107,7 +107,7 @@ def verify(project, compiler):
     with tempfile.TemporaryDirectory(prefix="bus-station-launch-menu-") as directory:
         fixture = Path(directory)
         for name in ("launcher.blood", "dashboard_colors.blood", "dashboard_keys.blood", "operator_ui.blood"):
-            shutil.copyfile(project / name, fixture / name)
+            shutil.copyfile(project / "src" / name, fixture / name)
         (fixture / "package.blood").write_text(
             'Package { name: "menu_fixture", toolchain: "0.0.26", entry: "menu_fixture.main" }\n')
         (fixture / "main.blood").write_text(HOST)

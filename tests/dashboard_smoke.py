@@ -104,7 +104,7 @@ def text_of(output):
 def verify(project, compiler):
     with tempfile.TemporaryDirectory(prefix="bus-station-dashboard-") as directory:
         fixture = Path(directory)
-        for source in [*project.glob("dashboard_*.blood"), *project.glob("store*.blood"), project / "operator_ui.blood"]:
+        for source in [*project.glob("src/dashboard_*.blood"), *project.glob("src/store*.blood"), project / "src/operator_ui.blood"]:
             if not source.name.endswith("_tests.blood"):
                 shutil.copyfile(source, fixture / source.name)
         (fixture / "package.blood").write_text(

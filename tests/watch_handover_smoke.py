@@ -57,7 +57,7 @@ def assert_nothing_leaked(fixture):
 
 
 def verify(binary, fixture):
-    sources = {name: fixture.source / name for name in ("store.blood", "dashboard_keys.blood", "dashboard_screen.blood", "dashboard_board.blood")}
+    sources = {name: fixture.source / "src" / name for name in ("store.blood", "dashboard_keys.blood", "dashboard_screen.blood", "dashboard_board.blood")}
     originals = {name: path.read_text() for name, path in sources.items()}
 
     def edit(name, old, new):
@@ -162,7 +162,7 @@ def verify(binary, fixture):
 
 def verify_codex(binary, fixture):
     """The card of a Codex hook postpones the new version, whose agents still ask through it."""
-    board = fixture.source / "dashboard_board.blood"
+    board = fixture.source / "src" / "dashboard_board.blood"
 
     def entries(key, value):
         return [entry for entry in fixture.launches() if entry.get(key) == value]
@@ -206,7 +206,7 @@ def verify_codex(binary, fixture):
 
 def verify_signal(binary, fixture):
     """A signal that arrives while the final state is checked still ends the station."""
-    main, board = fixture.source / "main.blood", fixture.source / "dashboard_board.blood"
+    main, board = fixture.source / "src" / "main.blood", fixture.source / "src" / "dashboard_board.blood"
     old = "return check_station_state()? }"
     assert old in main.read_text()
 
