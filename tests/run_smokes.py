@@ -15,7 +15,7 @@ os.environ["BUS_STATION_LOG_PORT"] = "1"
 
 PROJECT = Path(__file__).resolve().parent.parent
 # What each smoke takes: the binary, the compiler, or a server command.
-# The CI runs each group on a machine of its own; a new group also belongs in .github/workflows/ci.yml.
+# The CI runs each group on a machine of its own; a new group also belongs in .github/workflows/platform.yml.
 GROUPS = {
     "install": {
         "tests/source_map_smoke.py": "",
