@@ -5,7 +5,7 @@ runs:
   steps:
     - shell: bash
       run: |
-        curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+        curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
         echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
     # A frozen command does not download packages.
     - shell: bash

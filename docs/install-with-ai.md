@@ -30,18 +30,18 @@ ls ~/.blood/toolchains 2>/dev/null
 
 If `bus-station` is already there, go to [Update](#update) instead.
 
-## 2. Install Blood 0.0.26
+## 2. Install Blood 0.0.30
 
-Bus Station needs exactly this version, and a newer one does not work. Skip this step if `~/.blood/toolchains/v0.0.26` is there.
+Bus Station needs exactly this version, and a newer one does not work. Skip this step if `~/.blood/toolchains/v0.0.30` is there.
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26 --no-default
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30 --no-default
 ```
 
 `--no-default` leaves any other Blood version of the user as it is. Check the result:
 
 ```sh
-~/.blood/toolchains/v0.0.26/blood --version     # blood 0.0.26 ...
+~/.blood/toolchains/v0.0.30/blood --version     # blood 0.0.30 ...
 ```
 
 ## 3. Get the source
@@ -55,7 +55,7 @@ git clone https://github.com/Night-Depot/bus-station.git ~/bus-station
 ## 4. Build and install
 
 ```sh
-cd ~/bus-station && BLOOD_EXE="$HOME/.blood/toolchains/v0.0.26/blood" ./install.sh
+cd ~/bus-station && BLOOD_EXE="$HOME/.blood/toolchains/v0.0.30/blood" ./install.sh
 ```
 
 This downloads the locked packages, builds the program and makes three links:
@@ -107,8 +107,8 @@ Then read this file again in the new version, because the Blood version may have
 
 | Message | What to do |
 | --- | --- |
-| `Blood 0.0.26 is required, found: …` | Another version was used. Set `BLOOD_EXE` as in step 4. |
-| `Install Blood 0.0.26 first` | Do step 2, and set `BLOOD_EXE` as in step 4. |
-| `missing or invalid package provenance receipt` | The packages are not downloaded. Run `~/.blood/toolchains/v0.0.26/blood pkg fetch` in the source folder, then step 4 again. |
+| `Blood 0.0.30 is required, found: …` | Another version was used. Set `BLOOD_EXE` as in step 4. |
+| `Install Blood 0.0.30 first` | Do step 2, and set `BLOOD_EXE` as in step 4. |
+| `missing or invalid package provenance receipt` | The packages are not downloaded. Run `~/.blood/toolchains/v0.0.30/blood pkg fetch` in the source folder, then step 4 again. |
 | `Not overwriting existing unrelated path: …` | Something else has this name, perhaps an older copy of Bus Station. Show `ls -l` of the path to the user and ask. |
 | The check in step 5 cannot connect | Port 18766 may be in use. Try another one in both commands. |

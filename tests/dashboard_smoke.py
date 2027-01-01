@@ -22,7 +22,7 @@ os.environ["BUS_STATION_LOG_PORT"] = "1"
 HOST = r'''
 namespace dashboard_fixture
 
-pub fn main() -> u8 needs { std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     try {
         let args = std.os.args()
         let haiku = bus_station.dashboard.ModelChoice { provider: "Claude", id: "haiku", label: "Haiku" }
@@ -107,7 +107,7 @@ def verify(project, compiler):
         for folder in ("dashboard", "store"):
             shutil.copytree(project / "src" / folder, fixture / "src" / folder, ignore=shutil.ignore_patterns("*_tests.blood"))
         (fixture / "package.blood").write_text(
-            'Package { name: "dashboard_fixture", toolchain: "0.0.26", entry: "dashboard_fixture.main" }\n')
+            'Package { name: "dashboard_fixture", toolchain: "0.0.30", ffi: Ffi {}, entry: "dashboard_fixture.main" }\n')
         (fixture / "main.blood").write_text(HOST)
         binary = fixture / "dashboard"
         subprocess.run([compiler, "--db", str(fixture / "compiler-db"), "--frozen", "build", "-o", binary],

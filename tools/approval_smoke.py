@@ -39,7 +39,7 @@ priv fn answer(mut app: bus_station.protocol.StationApp, words: Vec<str>) -> str
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     try {
         let folder = std.os.args()[0].clone()
         let listener = bus_station.transport.listen(0)?

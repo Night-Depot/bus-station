@@ -30,10 +30,10 @@ Bus Station is a local coordination station for coding agents such as Claude Cod
 
 > Install Bus Station for me. Follow https://raw.githubusercontent.com/Night-Depot/bus-station/main/docs/install-with-ai.md
 
-**Or do it yourself.** You need macOS on Apple silicon or Linux, and exactly version 0.0.26 of [Blood](https://blood-lang.org). Dispatcher mode also needs the `claude` or `codex` command.
+**Or do it yourself.** You need macOS on Apple silicon or Linux, and exactly version 0.0.30 of [Blood](https://blood-lang.org). Dispatcher mode also needs the `claude` or `codex` command.
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
 git clone https://github.com/Night-Depot/bus-station.git
 cd bus-station
 ./install.sh
@@ -51,7 +51,7 @@ It downloads the locked packages, builds `build/bus-station` and links it into `
 
 ## Before you run it
 
-This is an early version. Blood itself is pre-alpha, and this project needs exactly Blood 0.0.26. It has been tested on macOS arm64 and, up to an earlier checkpoint, on Linux x86_64. The automated tests use fake Claude and Codex programs.
+This is an early version. Blood itself is pre-alpha, and this project needs exactly Blood 0.0.30. It has been tested on macOS arm64 and, up to an earlier checkpoint, on Linux x86_64. The automated tests use fake Claude and Codex programs.
 
 - **Every process on your machine is trusted.** The station listens only on `127.0.0.1` but has no login: any local process can join under any free name.
 - **Nothing is logged.** Only `--watch`, which is for developing this project, records sessions to a local log store. See [docs/session-logs.md](docs/session-logs.md).

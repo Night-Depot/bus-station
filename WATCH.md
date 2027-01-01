@@ -9,7 +9,7 @@
 3. When files are saved, the station builds a new version. Once it is built and checked, it replaces the old one in the same window. You go on with the same agents.
 4. If the build or the check fails, the old version goes on and the window shows the reason. The next save starts a new attempt.
 
-The station looks for the compiler as `install.sh` does: `BLOOD_EXE`, then `PATH`, then `~/.blood/bin/blood`. It must be version 0.0.26. A wrong `BLOOD_EXE` is an error, not a reason to use another compiler. The folder and the compiler are checked before the menu.
+The station looks for the compiler as `install.sh` does: `BLOOD_EXE`, then `PATH`, then `~/.blood/bin/blood`. It must be version 0.0.30. A wrong `BLOOD_EXE` is an error, not a reason to use another compiler. The folder and the compiler are checked before the menu.
 
 ## What is updated
 

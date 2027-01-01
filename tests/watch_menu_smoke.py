@@ -16,7 +16,7 @@ import managed_watch_smoke as watch
 # Port 1 is closed: a test never writes to the real session log.
 os.environ["BUS_STATION_LOG_PORT"] = "1"
 
-GOOD = "blood 0.0.26 (#26b18274, store vintage #33f2e756)"
+GOOD = "blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)"
 
 
 def write_compiler(path, version=GOOD, status=0, log=""):
@@ -53,7 +53,7 @@ def verify_lookup(binary, fixture, root):
             _, errors = host.communicate(timeout=10)
         assert host.returncode == 0 and errors == "bus-station: Session log offline, retrying\n", errors
 
-    refuse("no Blood compiler found; install Blood 0.0.26")
+    refuse("no Blood compiler found; install Blood 0.0.30")
     write_compiler(in_home, log=log)
     accept(in_home)
     write_compiler(on_path, log=log)
@@ -69,11 +69,11 @@ def verify_lookup(binary, fixture, root):
     refuse(f"BLOOD_EXE is not an executable file: {plain}", BLOOD_EXE=str(plain), **with_path)
     broken = write_compiler(root / "broken", status=3)
     refuse(f"cannot run the Blood compiler {broken}", BLOOD_EXE=str(broken), **with_path)
-    for version in ("blood 0.0.260 (#26b18274)", "blood 0.0.25", "blood 10.0.26", "something else"):
+    for version in ("blood 0.0.300 (#76630ce8)", "blood 0.0.25", "blood 10.0.30", "something else"):
         wrong = write_compiler(root / "wrong", version)
-        refuse(f"--watch needs Blood 0.0.26, but {wrong} is: {version}", BLOOD_EXE=str(wrong), **with_path)
-    write_compiler(on_path, "blood 0.0.260")
-    refuse(f"--watch needs Blood 0.0.26, but {on_path} is: blood 0.0.260", **with_path)
+        refuse(f"--watch needs Blood 0.0.30, but {wrong} is: {version}", BLOOD_EXE=str(wrong), **with_path)
+    write_compiler(on_path, "blood 0.0.300")
+    refuse(f"--watch needs Blood 0.0.30, but {on_path} is: blood 0.0.300", **with_path)
     shutil.rmtree(in_home.parents[1])
 
 
@@ -102,9 +102,9 @@ def launch(binary, folder, env):
 
 
 def verify_menu(binary, fixture, root):
-    wrong = write_compiler(root / "wrong", "blood 0.0.260")
+    wrong = write_compiler(root / "wrong", "blood 0.0.300")
     for folder, env, reason in (
-        (fixture.source, fixture.env | {"BLOOD_EXE": str(wrong)}, b"--watch needs Blood 0.0.26"),
+        (fixture.source, fixture.env | {"BLOOD_EXE": str(wrong)}, b"--watch needs Blood 0.0.30"),
         (fixture.launch_dir, fixture.env, b"--watch is only for developing Bus Station"),
     ):
         with launch(binary, folder, env) as (host, screen):

@@ -21,7 +21,7 @@ os.environ["BUS_STATION_LOG_PORT"] = "1"
 HOST = r'''
 namespace menu_fixture
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Poll, std.sys.Tty, std.sys.Stdio, std.sys.Signals } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Poll, std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.os.Libc } {
     try {
         let chosen = bus_station.launcher.choose()?
         if chosen is .Some(launch) {
@@ -109,7 +109,7 @@ def verify(project, compiler):
         for name in ("cli/launcher.blood", "dashboard/colors.blood", "dashboard/keys.blood", "dashboard/operator_ui.blood"):
             shutil.copyfile(project / "src" / name, fixture / Path(name).name)
         (fixture / "package.blood").write_text(
-            'Package { name: "menu_fixture", toolchain: "0.0.26", entry: "menu_fixture.main" }\n')
+            'Package { name: "menu_fixture", toolchain: "0.0.30", ffi: Ffi {}, entry: "menu_fixture.main" }\n')
         (fixture / "main.blood").write_text(HOST)
         (fixture / "error.blood").write_text(ERROR)
         binary = fixture / "menu"

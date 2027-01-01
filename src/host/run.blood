@@ -6,7 +6,7 @@ priv const RECENT: u64 = 10
 // Sockets and the keyboard wait for each other this long in the operator window.
 priv const KEY_WAIT_MS: u64 = 20
 // The version that package.lock and the sources were checked with.
-priv const COMPILER_VERSION: str = "0.0.26"
+priv const COMPILER_VERSION: str = "0.0.30"
 priv const LOG_NOTICE: str = "Session log offline, retrying"
 
 @derive(std.Json)
@@ -22,7 +22,7 @@ struct StationOptions {
     watch: bool = false,
 }
 
-priv fn is_terminal(number: i32) -> bool needs { std.sys.Tty } {
+priv fn is_terminal(number: i32) -> bool needs { std.sys.Tty, std.os.Libc } {
     let fd = std.os.from_raw(number)
     let terminal = (try std.sys.Tty.winsize(fd)).is_ok()
     let _ = std.os.into_raw(move fd)
@@ -375,7 +375,7 @@ priv fn station_compiler(root: str) -> str needs { std.sys.Env, std.sys.Fs, std.
     let answer = std.sys.Process.run(cmd) catch {
         _ => fail CliError { message: "cannot run the Blood compiler $compiler: --version failed" },
     }
-    // The commit follows the version: blood 0.0.26 (#26b18274, ...).
+    // The commit follows the version: blood 0.0.30 (#76630ce8, ...).
     if !"${answer.stdout.trim()} ".starts_with("blood $COMPILER_VERSION ") {
         fail CliError { message: "--watch needs Blood $COMPILER_VERSION, but $compiler is: ${answer.stdout.trim()}" }
     }
