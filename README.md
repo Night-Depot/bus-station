@@ -30,28 +30,36 @@ Bus Station is a local coordination station for coding agents such as Claude Cod
 
 > Install Bus Station for me. Follow https://raw.githubusercontent.com/Night-Depot/bus-station/main/docs/install-with-ai.md
 
-**Or do it yourself.** You need macOS on Apple silicon or Linux, and exactly version 0.0.26 of [Blood](https://blood-lang.org). Dispatcher mode also needs the `claude` or `codex` command.
+**Or do it yourself.** You need macOS 15 or newer on Apple silicon, or Linux on x86_64 with glibc 2.36 or newer, such as Ubuntu 24.04 or Debian 12. Dispatcher mode also needs the `claude` or `codex` command.
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
-git clone https://github.com/Night-Depot/bus-station.git
-cd bus-station
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/Night-Depot/bus-station/main/get.sh | sh
 bus-station --test-data
 ```
 
 The last command opens the dashboard with simulated agents and starts no models. When you are ready for real work, run `bus-station` and choose Manual or Dispatcher.
 
 <details>
-<summary>What the installer does</summary>
+<summary>What the installer does, updates and building from source</summary>
 
-It downloads the locked packages, builds `build/bus-station` and links it into `~/.local/bin`, so keep the checkout. It also links the `bus-station` skill for Codex and Claude Code. It overwrites nothing that it did not make and changes no MCP settings. `./install.sh --uninstall` removes only its own links.
+[get.sh](get.sh) downloads the latest [release](https://github.com/Night-Depot/bus-station/releases), checks its SHA-256 and puts it into `~/.local/lib/bus-station`. It links the program into `~/.local/bin` and the `bus-station` skill for Codex and Claude Code. It overwrites nothing that it did not make and changes no MCP settings or shell startup files. If the shell does not find `bus-station`, add `~/.local/bin` to `PATH`.
+
+Run the same command again to update. To uninstall, run `~/.local/lib/bus-station/install.sh --uninstall` and delete that folder.
+
+To build it yourself, for example to change it, you need exactly version 0.0.26 of [Blood](https://blood-lang.org), and on Linux also Clang 16 or newer with lld (`sudo apt install clang lld`). Keep the checkout, because the links point into it:
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+git clone https://github.com/Night-Depot/bus-station.git
+cd bus-station
+./install.sh
+```
 
 </details>
 
 ## Before you run it
 
-This is an early version. Blood itself is pre-alpha, and this project needs exactly Blood 0.0.26. It has been tested on macOS arm64 and, up to an earlier checkpoint, on Linux x86_64. The automated tests use fake Claude and Codex programs.
+This is an early version. Blood itself is pre-alpha. Every change is tested on macOS arm64 and Linux x86_64, with fake Claude and Codex programs.
 
 - **Every process on your machine is trusted.** The station listens only on `127.0.0.1` but has no login: any local process can join under any free name.
 - **Nothing is logged.** Only `--watch`, which is for developing this project, records sessions to a local log store. See [docs/session-logs.md](docs/session-logs.md).
